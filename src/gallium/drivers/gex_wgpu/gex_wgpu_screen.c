@@ -2002,6 +2002,10 @@ struct gex_wgpu_screen {
    /* Every context is driven from one thread (gex_wgpu_screen_one_thread):
     * a second context does not need the device lock. */
    bool one_thread;
+   /* GEX_WGPU_PERSIST_LAZY: the context whose last batch submit left
+    * persistent mappings unscanned (gex_wgpu_flush_persistent_maps), which
+    * the next submit of anything else scans first; NULL when none did. */
+   struct gex_wgpu_context *persist_deferred;
    /* The batch bits handed to this screen's contexts
     * (gex_wgpu_context::batch_bit), and how many live contexts share
     * GEX_WGPU_SHARED_BATCH_BIT. */
@@ -2345,8 +2349,11 @@ struct gex_wgpu_repeat_cmd {
 };
 
 struct gex_wgpu_context {
-   struct pipe_context base;
+   struct pipe_context base;   /* first: a pipe_context is cast to this */
    bool failed;
+   /* GEX_WGPU_BG_LAST: for each of a draw's four bind groups, the cache slot
+    * that answered the previous draw (gex_wgpu_cached_bind_group). */
+   struct gex_wgpu_bg_cache_slot *bg_last[4];
    /* The pipeline memo (draw_vbo_inner, GEX_WGPU_NO_PIPELINE_MEMO): bumped by the
     * setters whose state feeds a pipeline and is not compared by value there --
     * the framebuffer, a changed polygon stipple, shader images. */
@@ -6872,10 +6879,18 @@ static bool gex_wgpu_entry_timing_enabled(void);
 
 static void gex_wgpu_reap(struct gex_wgpu_screen *screen);
 
-/* Every submission goes through here; see gex_wgpu_screen::queue_lock. */
+static void gex_wgpu_persist_deferred_flush(struct gex_wgpu_screen *screen);
+/* Which function's submit ran a deferred scan, for the census line. */
+static const char *gex_wgpu_persist_deferred_by;
+
+/* Every submission goes through here; see gex_wgpu_screen::queue_lock.
+ * gex_wgpu_queue_submit first scans the persistent mappings a batch submit
+ * left unscanned (GEX_WGPU_PERSIST_LAZY); gex_wgpu_queue_submit_batch does
+ * not, and is for a batch, whose mappings were scanned for it, and for a
+ * command buffer that reads no buffer (copy_texture_region's). */
 static void
-gex_wgpu_queue_submit(struct gex_wgpu_screen *screen, size_t count,
-                      WGPUCommandBuffer const *buffers)
+gex_wgpu_queue_submit_batch(struct gex_wgpu_screen *screen, size_t count,
+                            WGPUCommandBuffer const *buffers)
 {
    simple_mtx_lock(&screen->queue_lock);
    gex_wgpu_coalesce_flush();
@@ -6883,6 +6898,19 @@ gex_wgpu_queue_submit(struct gex_wgpu_screen *screen, size_t count,
    simple_mtx_unlock(&screen->queue_lock);
    gex_wgpu_reap(screen);
 }
+
+static void
+gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
+                           WGPUCommandBuffer const *buffers, const char *by)
+{
+   if (screen->persist_deferred) {
+      gex_wgpu_persist_deferred_by = by;
+      gex_wgpu_persist_deferred_flush(screen);
+   }
+   gex_wgpu_queue_submit_batch(screen, count, buffers);
+}
+#define gex_wgpu_queue_submit(screen, count, buffers) \
+   gex_wgpu_queue_submit_from((screen), (count), (buffers), __func__)
 
 /* Memory let go of is destroyed, not only released. In a browser the last
  * release of a buffer or texture only lets JavaScript collect it, whenever
@@ -29600,7 +29628,10 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!commands)
       GEX_COPY_DONE(false);
-   gex_wgpu_queue_submit(screen, 1, &commands);
+   /* Texture to texture and nothing else, so no persistent mapping this
+    * left unscanned can be read by it (GEX_WGPU_PERSIST_LAZY): Minecraft
+    * 26.3 makes one of these, flipped, a frame. */
+   gex_wgpu_queue_submit_batch(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
    (void)ctx;
    GEX_COPY_DONE(true);
@@ -43547,18 +43578,95 @@ gex_wgpu_last_diff(const uint8_t *a, const uint8_t *b, uint32_t from,
 /* Bytes this function hands queue.writeBuffer, reported every 2,000 calls that
  * found a write mapping: the per-submit cost the census line does not show. */
 static uint64_t gex_wgpu_persist_bytes, gex_wgpu_persist_calls;
+static uint64_t gex_wgpu_persist_compared, gex_wgpu_persist_skipped,
+                gex_wgpu_persist_deferred_runs, gex_wgpu_persist_gpu_scanned;
+
+/* Whether n bytes at a and b differ; n a multiple of 32. Thirty-two bytes a
+ * step, where musl's memcmp compares four: this pass reads every write-mapped
+ * persistent buffer at every scan. */
+static bool
+gex_wgpu_block_differs(const uint8_t *a, const uint8_t *b, uint32_t n)
+{
+   for (uint32_t i = 0; i < n; i += 32) {
+      uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+      memcpy(&a0, a + i, 8);
+      memcpy(&a1, a + i + 8, 8);
+      memcpy(&a2, a + i + 16, 8);
+      memcpy(&a3, a + i + 24, 8);
+      memcpy(&b0, b + i, 8);
+      memcpy(&b1, b + i + 8, 8);
+      memcpy(&b2, b + i + 16, 8);
+      memcpy(&b3, b + i + 24, 8);
+      if ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3))
+         return true;
+   }
+   return false;
+}
+
+/* GEX_WGPU_PERSIST_LAZY (default on; "0" scans every write mapping at every
+ * submit, as before): a batch's submit scans only the CPU-written mappings
+ * the batch touched (gex_wgpu_batch_touch).
+ *
+ * The scan has to reach a mapping before any GPU work that reads it, and
+ * nothing sooner. Work reaches the GPU in two ways: a batch, whose draws,
+ * clears, copies and blits touch every buffer they read, and a command
+ * buffer of its own, which every other path submits through
+ * gex_wgpu_queue_submit. So a batch submit scans what the batch touched
+ * (everything, if batch_touched ran out of room), and leaves the rest to the
+ * next submit of anything else, which scans them first. A buffer the GPU also
+ * writes is always scanned: its diff is what keeps the shader's writes.
+ *
+ * Minecraft 26.3's renderpearl keeps ~49 mappings write-mapped persistent and
+ * coherent, a ring of transient blocks it writes a few of a frame, and main
+ * submits ~4 times a frame, comparing ~1.9 MiB each time (2026-12-08). A
+ * mapping is listed by the context that made it and another context's batch
+ * can read it, so a batch submit first scans what another context left. */
+static bool
+gex_wgpu_persist_lazy(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("GEX_WGPU_PERSIST_LAZY");
+      on = !v || *v != '0';
+   }
+   return on != 0;
+}
 
 static void
-gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx)
+gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   if (ctx->persistent_count && ++gex_wgpu_persist_calls % 2000 == 0) {
-      fprintf(stderr, "gex-wgpu: persistent mappings sent %.2f MiB a submit "
-              "over the last 2000 submits (%u mapped)\n",
+   /* Counted per submit: a deferred scan is not one. */
+   if (batch_only && ctx->persistent_count &&
+       ++gex_wgpu_persist_calls % 2000 == 0) {
+      fprintf(stderr, "gex-wgpu: persistent mappings sent %.2f MiB and "
+              "compared %.2f MiB a submit over the last 2000 submits (%u "
+              "mapped; %.1f a submit left for later as not read by the batch, "
+              "%.1f also written by the GPU and always compared, %.2f "
+              "deferred scans a submit, the last for %s; "
+              "GEX_WGPU_PERSIST_LAZY)\n",
               gex_wgpu_persist_bytes / 2000.0 / 1048576.0,
-              ctx->persistent_count);
+              gex_wgpu_persist_compared / 2000.0 / 1048576.0,
+              ctx->persistent_count, gex_wgpu_persist_skipped / 2000.0,
+              gex_wgpu_persist_gpu_scanned / 2000.0,
+              gex_wgpu_persist_deferred_runs / 2000.0,
+              gex_wgpu_persist_deferred_by ? gex_wgpu_persist_deferred_by
+                                           : "none");
       gex_wgpu_persist_bytes = 0;
+      gex_wgpu_persist_compared = 0;
+      gex_wgpu_persist_skipped = 0;
+      gex_wgpu_persist_deferred_runs = 0;
+      gex_wgpu_persist_gpu_scanned = 0;
    }
+   batch_only = batch_only && gex_wgpu_persist_lazy() &&
+                !ctx->batch_touched_overflowed;
+   /* What another context left may be read by this batch. */
+   if (screen->persist_deferred && screen->persist_deferred != ctx) {
+      gex_wgpu_persist_deferred_by = "another context's batch";
+      gex_wgpu_persist_deferred_flush(screen);
+   }
+   if (!batch_only && screen->persist_deferred == ctx)
+      screen->persist_deferred = NULL;
    for (unsigned i = 0; i < ctx->persistent_count; ++i) {
       struct gex_wgpu_resource *gex = gex_resource(ctx->persistent[i]);
       if (!gex->buffer || !gex->shadow)
@@ -43609,6 +43717,12 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx)
        * and sends each run of changed blocks on its own: a ring's few
        * written spans, not the span from the first change to the last. */
       if (!gex->gpu_written) {
+         if (batch_only && gex->persistent_sent &&
+             !(gex->in_batch & ctx->batch_bit)) {
+            ++gex_wgpu_persist_skipped;
+            screen->persist_deferred = ctx;
+            continue;
+         }
          if (!gex->persistent_sent) {
             gex->persistent_sent = MALLOC(size);
             if (!gex->persistent_sent) {
@@ -43630,10 +43744,18 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx)
          }
          const uint32_t block = 4096;
          uint32_t run = UINT32_MAX;
+         gex_wgpu_persist_compared += size;
          for (uint32_t at = 0;; at += block) {
             const uint32_t n = at < size ? MIN2(block, size - at) : 0;
+            /* size is a multiple of four; the tail past the last 32 the
+             * plain way. */
+            const uint32_t wide = n & ~31u;
             const bool dirty =
-               n && memcmp(gex->shadow + at, gex->persistent_sent + at, n);
+               n && (gex_wgpu_block_differs(gex->shadow + at,
+                                            gex->persistent_sent + at, wide) ||
+                     (n > wide &&
+                      memcmp(gex->shadow + at + wide,
+                             gex->persistent_sent + at + wide, n - wide)));
             if (dirty && run == UINT32_MAX)
                run = at;
             if (!dirty && run != UINT32_MAX) {
@@ -43673,6 +43795,8 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx)
          /* Nothing has been sent, so everything differs. */
          memset(gex->persistent_sent, ~gex->shadow[0], size);
       }
+      gex_wgpu_persist_compared += size;
+      ++gex_wgpu_persist_gpu_scanned;
       uint32_t first = gex_wgpu_first_diff(gex->shadow, gex->persistent_sent, size);
       if (first == size)
          continue;
@@ -43692,6 +43816,19 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx)
       if (gex->bytes_written < size)
          gex->bytes_written = size;
    }
+}
+
+/* What a batch submit left unscanned (GEX_WGPU_PERSIST_LAZY), before
+ * anything else reaches the GPU. */
+static void
+gex_wgpu_persist_deferred_flush(struct gex_wgpu_screen *screen)
+{
+   struct gex_wgpu_context *ctx = screen->persist_deferred;
+   screen->persist_deferred = NULL;
+   if (!ctx || ctx->failed)
+      return;
+   ++gex_wgpu_persist_deferred_runs;
+   gex_wgpu_flush_persistent_maps(ctx, false);
 }
 
 /* And the other direction, which did not exist.
@@ -43751,6 +43888,17 @@ gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
          continue;
       if (add)
          return;                       /* already tracked */
+      /* The unmap sends the mapped range from the shadow without telling the
+       * diff, so a later mapping's diff would compare against bytes the
+       * device no longer holds, and miss a write that puts one back. With
+       * none, its first scan sends the shadow whole: right for a buffer only
+       * the CPU writes. One the GPU writes keeps its record (the whole-shadow
+       * send would overwrite the shader's writes). */
+      struct gex_wgpu_resource *gex = gex_resource(resource);
+      if (!gex->gpu_written && gex->persistent_sent) {
+         FREE(gex->persistent_sent);
+         gex->persistent_sent = NULL;
+      }
       ctx->persistent[i] = ctx->persistent[ctx->persistent_count - 1];
       ctx->persistent[--ctx->persistent_count] = NULL;
       return;
@@ -43801,7 +43949,7 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
     * ring is flushed above: whatever the application has written into a
     * persistently mapped buffer has to reach the device before the work that
     * reads it. */
-   gex_wgpu_flush_persistent_maps(ctx);
+   gex_wgpu_flush_persistent_maps(ctx, true);
    /* Let the batch go **before** the early return, not after it.
     *
     * Every entry in batch_touched holds a `pipe_resource` reference and sets
@@ -43880,10 +44028,10 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
       /* One submit, in this order: the carried contents are in place
        * before any draw of the batch reads them. */
       WGPUCommandBuffer both[2] = {prologue, command};
-      gex_wgpu_queue_submit(gex_screen(ctx->base.screen), 2, both);
+      gex_wgpu_queue_submit_batch(gex_screen(ctx->base.screen), 2, both);
       wgpuCommandBufferRelease(prologue);
    } else {
-      gex_wgpu_queue_submit(gex_screen(ctx->base.screen), 1, &command);
+      gex_wgpu_queue_submit_batch(gex_screen(ctx->base.screen), 1, &command);
    }
    wgpuCommandBufferRelease(command);
    gex_wgpu_verify_check(ctx);
@@ -44257,16 +44405,51 @@ gex_wgpu_release_retired_groups(struct gex_wgpu_screen *screen)
  * view and sampler in it -- so none of those handles can be freed and their
  * addresses reused while the key still names them. Without that reference a
  * recycled address would silently match the wrong entry. */
+static uint64_t gex_wgpu_bg_last_hits, gex_wgpu_bg_lookups;
+
+/* GEX_WGPU_BG_LAST (default on; "0" is the A/B): a draw's bind group is most
+ * often the one the previous draw used, so the slot that answered then is
+ * compared first, whole key and all, before the group is hashed and its set
+ * searched. The slot is re-checked as the set search would check it (in use,
+ * this epoch, same layout and entries), so a slot evicted, forgotten or
+ * refilled since answers only if it now holds this very key. Slots are the
+ * screen's for its life. */
+static bool
+gex_wgpu_bg_last_on(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("GEX_WGPU_BG_LAST");
+      on = !v || *v != '0';
+   }
+   return on != 0;
+}
+
 static WGPUBindGroup
 gex_wgpu_cached_bind_group(struct gex_wgpu_screen *screen,
                            const char *label, WGPUBindGroupLayout layout,
-                           const WGPUBindGroupEntry *entries, unsigned count)
+                           const WGPUBindGroupEntry *entries, unsigned count,
+                           struct gex_wgpu_bg_cache_slot **last)
 {
    simple_mtx_lock(&screen->cache_lock);
    if (count > GEX_WGPU_CACHE_MAX_ENTRIES)
       { const WGPUBindGroup gex_ret = NULL;
         simple_mtx_unlock(&screen->cache_lock);
         return gex_ret; }
+   ++gex_wgpu_bg_lookups;
+   if (last && *last && gex_wgpu_bg_last_on()) {
+      struct gex_wgpu_bg_cache_slot *seen = *last;
+      if (seen->used && seen->epoch == screen->cache_epoch &&
+          seen->layout == layout && seen->count == count &&
+          gex_wgpu_bg_entries_equal(seen->entries, entries, count)) {
+         seen->last_used = ++screen->bg_cache_clock;
+         ++screen->bg_cache_hits;
+         ++gex_wgpu_bg_last_hits;
+         const WGPUBindGroup gex_ret = seen->group;
+         simple_mtx_unlock(&screen->cache_lock);
+         return gex_ret;
+      }
+   }
    /* Hashed and compared field by field, not as raw bytes.
     *
     * WGPUBindGroupEntry has padding between its members, and assigning a
@@ -44311,6 +44494,8 @@ gex_wgpu_cached_bind_group(struct gex_wgpu_screen *screen,
           gex_wgpu_bg_entries_equal(candidate->entries, entries, count)) {
          candidate->last_used = now;
          ++screen->bg_cache_hits;
+         if (last)
+            *last = candidate;
          { const WGPUBindGroup gex_ret = candidate->group;
            simple_mtx_unlock(&screen->cache_lock);
            return gex_ret; }
@@ -44402,6 +44587,8 @@ gex_wgpu_cached_bind_group(struct gex_wgpu_screen *screen,
    /* Held until this slot is evicted; see gex_wgpu_bg_entries_ref. */
    gex_wgpu_bg_entries_ref(slot->entries, slot->count);
    slot->group = group;
+   if (last)
+      *last = slot;
    { const WGPUBindGroup gex_ret = group;
      simple_mtx_unlock(&screen->cache_lock);
      return gex_ret; }
@@ -47476,10 +47663,14 @@ gex_wgpu_pipe_memo_report(void)
    if (n >= 65536 && (n & (n - 1)) == 0)
       fprintf(stderr, "gex-wgpu: pipeline memo: %llu hits, %llu misses, %llu "
               "bypassed; verify mismatches %llu (GEX_WGPU_PIPELINE_MEMO_VERIFY "
-              "must read 0)\n", (unsigned long long)gex_wgpu_pipe_memo_hits,
+              "must read 0); bind groups found at the previous draw's slot "
+              "%llu of %llu (GEX_WGPU_BG_LAST)\n",
+              (unsigned long long)gex_wgpu_pipe_memo_hits,
               (unsigned long long)gex_wgpu_pipe_memo_misses,
               (unsigned long long)gex_wgpu_pipe_memo_bypass,
-              (unsigned long long)gex_wgpu_pipe_memo_mismatch);
+              (unsigned long long)gex_wgpu_pipe_memo_mismatch,
+              (unsigned long long)gex_wgpu_bg_last_hits,
+              (unsigned long long)gex_wgpu_bg_lookups);
 }
 
 /* GEX_WGPU_PIPELINE_MEMO_VERIFY: a hit whose answer differs from the full
@@ -51462,7 +51653,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       bind_desc.entries = entries;
       bind_groups[0] = gex_wgpu_cached_bind_group(
          screen, group_label[0], bind_desc.layout, bind_desc.entries,
-         bind_desc.entryCount);
+         bind_desc.entryCount,
+         &ctx->bg_last[0]);
    }
    if (pipeline && needs_vertex_constant) {
       /* Uniform blocks plus the transform feedback capture buffers, which
@@ -51706,7 +51898,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       bind_desc.entries = entries;
       bind_groups[1] = gex_wgpu_cached_bind_group(
          screen, group_label[1], bind_desc.layout, bind_desc.entries,
-         bind_desc.entryCount);
+         bind_desc.entryCount,
+         &ctx->bg_last[1]);
    }
    if (pipeline && needs_fragment_constant) {
       WGPUBindGroupEntry entries[GEX_WGPU_MAX_CONSTANT_BUFFERS +
@@ -52022,7 +52215,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       bind_desc.entries = entries;
       bind_groups[2] = gex_wgpu_cached_bind_group(
          screen, group_label[2], bind_desc.layout, bind_desc.entries,
-         bind_desc.entryCount);
+         bind_desc.entryCount,
+         &ctx->bg_last[2]);
    }
    if (pipeline && needs_vertex_texture) {
       WGPUBindGroupEntry entries[2 * GEX_WGPU_MAX_SAMPLERS];
@@ -52069,7 +52263,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       bind_desc.entries = entries;
       bind_groups[3] = gex_wgpu_cached_bind_group(
          screen, group_label[3], bind_desc.layout, bind_desc.entries,
-         bind_desc.entryCount);
+         bind_desc.entryCount,
+         &ctx->bg_last[3]);
    }
    /* The image views are this function's own, unlike everything else here.
     * Dropping the local reference is safe because the *cache* holds one for
@@ -53007,6 +53202,8 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
       simple_mtx_unlock(&gex->cache_lock);
    }
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   if (gex_screen(pipe->screen)->persist_deferred == ctx)
+      gex_wgpu_persist_deferred_flush(gex_screen(pipe->screen));
    free(ctx->persistent);
    FREE(ctx->pipe_memo);
    for (unsigned rt = 0; rt < 8; ++rt) {
