@@ -147,11 +147,14 @@ wvk_device_memory_get_buffer(struct wvk_device *dev, struct wvk_device_memory *m
       desc.label = wvk_sv("VkDeviceMemory");
       desc.usage = WVK_BUFFER_USAGE;
       desc.size = size;
-      mem->buffer = wgpuDeviceCreateBuffer(dev->wgpu, &desc);
-      if (!mem->buffer)
+      WGPUBuffer buffer = wgpuDeviceCreateBuffer(dev->wgpu, &desc);
+      if (!buffer)
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       mem->buffer_size = size;
       mem->serial = p_atomic_inc_return(&dev->next_memory_serial);
+      /* Last, and released: a remote worker binds to memory that has its
+       * buffer without the main thread (wvk_bind_buffer_memory2_ready). */
+      __atomic_store_n(&mem->buffer, buffer, __ATOMIC_RELEASE);
    }
    *out = mem->buffer;
    return VK_SUCCESS;

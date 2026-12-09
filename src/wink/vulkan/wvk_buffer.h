@@ -20,4 +20,10 @@ struct wvk_buffer {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(wvk_buffer, vk.base, VkBuffer, VK_OBJECT_TYPE_BUFFER)
 
+/* wink_vk_rpc_gen.py's LOCAL_WHEN predicates for vkBindBufferMemory and
+ * vkBindBufferMemory2 (wvk_buffer.c). */
+bool wvk_bind_buffer_memory_ready(VkDeviceMemory memory);
+bool wvk_bind_buffer_memory2_ready(uint32_t count,
+                                   const VkBindBufferMemoryInfo *infos);
+
 #endif

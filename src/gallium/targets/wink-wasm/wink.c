@@ -1875,7 +1875,11 @@ wink_vk_async_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentI
 }
 
 /* WINK_VK_CENSUS=1: every 240 presents, which entrypoints still waited for
- * the main thread, a frame, and how many submits and presents did not. */
+ * the main thread, a frame, and how many submits and presents did not; and
+ * how long the worker slept waiting for the GPU (wvk_sync.c), which a submit
+ * reaches only once main has heard wgpuQueueOnSubmittedWorkDone. */
+extern uint64_t wvk_worker_wait_ns, wvk_worker_waits;
+
 static void
 wink_vk_census(void)
 {
@@ -1900,6 +1904,9 @@ wink_vk_census(void)
            "%.2f presents a frame queued without waiting\n", total / (double)presents, presents, len ? line : "none",
            __atomic_exchange_n(&wink_vk_async_submits, 0, __ATOMIC_RELAXED) / (double)presents,
            __atomic_exchange_n(&wink_vk_async_presents, 0, __ATOMIC_RELAXED) / (double)presents);
+   fprintf(stderr, "wink: Vulkan slept %.2f ms a frame in %.2f waits a frame for the GPU to finish a submit, over %u "
+           "presents\n", __atomic_exchange_n(&wvk_worker_wait_ns, 0, __ATOMIC_RELAXED) / 1e6 / presents,
+           __atomic_exchange_n(&wvk_worker_waits, 0, __ATOMIC_RELAXED) / (double)presents, presents);
    presents = 0;
 }
 #endif

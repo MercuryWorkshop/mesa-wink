@@ -72,6 +72,10 @@ is_done(struct wvk_queue *queue, const struct wvk_sync *sync, bool pending_is_en
    return pending_is_enough || wvk_queue_completed(queue) >= serial;
 }
 
+/* For wink's WINK_VK_CENSUS line: how long, and how many times, a worker
+ * slept below waiting for the GPU. */
+PUBLIC uint64_t wvk_worker_wait_ns, wvk_worker_waits;
+
 /* Remote mode, on the application's worker: the main thread drives WebGPU and
  * retires submits (try_retire, in wvk_queue.c); sleep until it makes progress.
  * No round trip to the main thread, and no polling. */
@@ -100,6 +104,8 @@ wait_many_on_worker(struct wvk_device *dev, uint32_t wait_count, const struct vk
       /* Wake at least every 50 ms anyway, in case something changed without a notify. */
       const uint64_t left = abs_timeout_ns - now;
       wvk_platform_wait_word(&dev->queue.progress, seen, MIN2(left, 50ull * 1000 * 1000));
+      __atomic_add_fetch(&wvk_worker_wait_ns, os_time_get_nano() - now, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&wvk_worker_waits, 1, __ATOMIC_RELAXED);
    }
 }
 

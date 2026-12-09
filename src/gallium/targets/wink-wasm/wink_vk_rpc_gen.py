@@ -35,10 +35,32 @@ LOCAL = {
     'vkGetDeviceBufferMemoryRequirementsKHR',
     # the queue object itself
     'vkGetDeviceQueue', 'vkGetDeviceQueue2',
-    # fences and acquires: CPU state the main thread updates and notifies,
-    # waited for on the worker (wvk_sync_wait_many, wvk_AcquireNextImage2KHR)
+    # fences, semaphores and acquires: CPU state the main thread updates and
+    # notifies, waited for on the worker (wvk_sync_wait_many,
+    # wvk_AcquireNextImage2KHR). A timeline semaphore is Mesa's vk_sync_timeline
+    # over wvk's binary syncs: its wait takes the timeline's mutex and condition
+    # variable, which the main thread's submits signal, and submits nothing.
+    # vkSignalSemaphore stays a round trip: a host signal flushes deferred
+    # submits (vk_common_SignalSemaphore -> vk_device_flush).
     'vkWaitForFences', 'vkGetFenceStatus', 'vkResetFences',
+    'vkWaitSemaphores', 'vkWaitSemaphoresKHR',
+    'vkGetSemaphoreCounterValue', 'vkGetSemaphoreCounterValueKHR',
     'vkAcquireNextImageKHR', 'vkAcquireNextImage2KHR',
+    # buffers and buffer views are CPU objects until a submit replays them;
+    # a buffer's WGPUBuffer is its memory's (wvk_buffer.c, wvk_CreateBufferView)
+    'vkCreateBuffer', 'vkDestroyBuffer', 'vkCreateBufferView', 'vkDestroyBufferView',
+}
+
+# Run on the calling worker when the predicate holds, else a round trip. Binding
+# buffer memory creates the memory's WGPUBuffer on its first bind
+# (wvk_device_memory_get_buffer), and only that needs the main thread; the
+# predicates (wvk_buffer.c) say whether every memory already has one.
+LOCAL_WHEN = {
+    'vkBindBufferMemory': ('wvk_bind_buffer_memory_ready(memory)',
+                           'bool wvk_bind_buffer_memory_ready(VkDeviceMemory memory);'),
+    'vkBindBufferMemory2': ('wvk_bind_buffer_memory2_ready(bindInfoCount, pBindInfos)',
+                            'bool wvk_bind_buffer_memory2_ready(uint32_t count, const VkBindBufferMemoryInfo *infos);'),
+    'vkBindBufferMemory2KHR': ('wvk_bind_buffer_memory2_ready(bindInfoCount, pBindInfos)', None),
 }
 
 # Queued for the main thread without waiting for it (wink.c's
@@ -70,6 +92,7 @@ def generate(header):
     lines += [f'   "{name}",' for name in functions]
     lines += ['};']
     names = list(functions)
+    lines += [proto for _, proto in LOCAL_WHEN.values() if proto]
     for name in ASYNC:
         if name in functions:
             ret, params = functions[name]
@@ -89,6 +112,11 @@ def generate(header):
         tag = 'wink_vk_rpc_' + name
         lines += [f'struct {tag}_args {{']
         census = f'   __atomic_add_fetch(&wink_vk_rpc_calls[{index}], 1, __ATOMIC_RELAXED);'
+        if name in LOCAL_WHEN:
+            census = (f'   if ({LOCAL_WHEN[name][0]}) {{\n'
+                      f'      PFN_{name} fn = (PFN_{name})p_atomic_read(&wink_vk_rpc_targets[{index}]);\n'
+                      f'      {"" if ret == "void" else "return "}fn({", ".join(names)});\n'
+                      + ('      return;\n' if ret == 'void' else '') + '   }\n' + census)
         lines += ['   ' + field for field in fields]
         if ret != 'void':
             lines += [f'   {ret} result;']
@@ -102,17 +130,6 @@ def generate(header):
         lines += ['}', f'static VKAPI_ATTR {ret} VKAPI_CALL {tag}({params}) {{',
                   census,
                   f'   struct {tag}_args a = {{' + ', '.join('.' + arg + ' = ' + arg for arg in names) + '};']
-        if name in ('vkWaitForFences', 'vkWaitSemaphores', 'vkWaitSemaphoresKHR'):
-            # A queued infinite wait must not hold up a signal/submission from
-            # another worker. Return to the runner between nonblocking polls.
-            lines += ['   if (!emscripten_is_main_browser_thread()) {',
-                      '      const uint64_t start = os_time_get_nano();',
-                      '      a.timeout = 0;', '      for (;;) {',
-                      f'         wink_rpc({tag}_call, &a);',
-                      '         if (a.result != VK_TIMEOUT ||',
-                      '             (uint64_t)os_time_get_nano() - start >= timeout)',
-                      '            return a.result;',
-                      '         os_time_sleep(1000);', '      }', '   }']
         lines += [f'   wink_rpc({tag}_call, &a);']
         if ret != 'void':
             lines += ['   return a.result;']

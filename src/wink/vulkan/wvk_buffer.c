@@ -92,6 +92,28 @@ wvk_GetDeviceBufferMemoryRequirements(VkDevice _device, const VkDeviceBufferMemo
                     pMemoryRequirements);
 }
 
+/* Whether binding these needs no WebGPU call, so that a remote worker can bind
+ * without the main thread (wink_vk_rpc_gen.py's LOCAL_WHEN): every memory
+ * already has its WGPUBuffer, which wvk_device_memory_get_buffer makes on a
+ * memory's first bind. What a bind then writes, buffer->mem and ->offset, is
+ * read by the replay of a submit queued after it. */
+PUBLIC bool
+wvk_bind_buffer_memory_ready(VkDeviceMemory memory)
+{
+   VK_FROM_HANDLE(wvk_device_memory, mem, memory);
+   return mem && __atomic_load_n(&mem->buffer, __ATOMIC_ACQUIRE) != NULL;
+}
+
+PUBLIC bool
+wvk_bind_buffer_memory2_ready(uint32_t count, const VkBindBufferMemoryInfo *infos)
+{
+   for (uint32_t i = 0; i < count; ++i) {
+      if (!wvk_bind_buffer_memory_ready(infos[i].memory))
+         return false;
+   }
+   return true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wvk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindBufferMemoryInfo *pBindInfos)
 {
