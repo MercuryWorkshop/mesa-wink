@@ -112,6 +112,23 @@ class PrintCode(gl_XML.gl_print_base):
                     out('if (s)')
                     out('   return s;')
                 out('}')
+            # WINK_LOCAL_GETERROR and WINK_ASYNC_BUFFERS (glthread.c).
+            if func.name == 'GetError':
+                out('{')
+                with indent():
+                    out('GLenum r;')
+                    out('if (_mesa_glthread_remote_GetError(ctx, &r))')
+                    out('   return r;')
+                out('}')
+            if func.name == 'CreateBuffers':
+                out('if (_mesa_glthread_remote_CreateBuffers(ctx, {0}))'.format(args))
+                out('   return;')
+            if func.name in ('BufferStorage', 'NamedBufferStorage'):
+                out('if (_mesa_glthread_remote_BufferStorage(ctx, {0}, {1}))'.format(
+                    args, 'true' if func.name == 'NamedBufferStorage' else 'false'))
+                out('   return;')
+            if func.name == 'NamedBufferStorageEXT':
+                out('_mesa_glthread_remote_forget_names(ctx, 1, &buffer);')
             if func.name == 'ClientWaitSync':
                 out('{')
                 with indent():

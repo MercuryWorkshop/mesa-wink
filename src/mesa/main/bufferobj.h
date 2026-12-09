@@ -47,6 +47,12 @@ GLboolean _mesa_bufferobj_data(struct gl_context *ctx,
                             GLenum usage,
                             GLbitfield storageFlags,
                             struct gl_buffer_object *obj);
+#if MESA_GLTHREAD_REMOTE
+void
+_mesa_create_reserved_buffers(struct gl_context *ctx, GLsizei n,
+                              const GLuint *names);
+#endif
+
 void
 _mesa_bufferobj_get_subdata(struct gl_context *ctx,
                             GLintptrARB offset,

@@ -37,6 +37,7 @@
 #include "main/glthread.h"
 #include "main/glthread_marshal.h"
 #include "main/hash.h"
+#include "main/bufferobj.h"
 #include "main/image.h"
 #include "main/glformats.h"
 #include "dispatch.h"
@@ -281,6 +282,9 @@ _mesa_glthread_init_remote(struct gl_context *ctx, util_queue_kick_func kick,
 
    glthread->remote = true;
    glthread->driver_thread = thrd_current();
+   /* WINK_LOCAL_GETERROR: whatever ran before glthread may have left an
+    * error, so the first GetError asks. */
+   glthread->cmd_seq = 1;
    glthread_init_state(ctx);
    if (!util_queue_is_initialized(&glthread->queue)) {
       glthread->remote = false;
@@ -774,6 +778,7 @@ _mesa_glthread_call(struct gl_context *ctx,
 {
    struct glthread_state *glthread = &ctx->GLThread;
 
+   glthread->cmd_seq++;   /* WINK_LOCAL_GETERROR: it may raise an error */
    if (u_thread_is_self(glthread->driver_thread)) {
       _mesa_glthread_finish(ctx);
       struct _glapi_table *dispatch = GET_DISPATCH();
@@ -801,6 +806,7 @@ _mesa_glthread_call_async(struct gl_context *ctx,
                           void *data, struct util_queue_fence *fence)
 {
    struct glthread_call *call = malloc(sizeof(*call));
+   ctx->GLThread.cmd_seq++;   /* WINK_LOCAL_GETERROR */
    call->ctx = ctx;
    call->fn = fn;
    call->data = data;
@@ -925,6 +931,247 @@ _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
    }
 
    glthread_unref_sync(ctx, obj);
+   return true;
+}
+
+/* WINK_LOCAL_GETERROR and WINK_ASYNC_BUFFERS (both default on; "0" is the
+ * A/B): glGetError, glCreateBuffers and glBufferStorage / glNamedBufferStorage
+ * on a remote context's application thread, without a round trip.
+ *
+ * Each returns a value or reads client memory of no stated size, so glthread
+ * marshals them synchronously, and in remote mode each made the application
+ * thread wait until the driver thread had executed everything queued.
+ * Minecraft 26.3's renderpearl brackets every buffer it makes with
+ * clearGlErrors (GetError until NO_ERROR), CreateBuffers, NamedBufferStorage
+ * and GetError, and clears errors before every map: ~19 round trips a frame,
+ * ~17 of them these four (2026-12-08).
+ *
+ * CreateBuffers hands out names glGenBuffers reserved on the driver thread, 64
+ * to a round trip, and queues their objects' creation: what glCreateBuffers
+ * does with names it finds itself (_mesa_create_reserved_buffers). Until then
+ * a reserved name is a glGenBuffers name the application never saw: IsBuffer
+ * is false for it and nothing else can bind it. BufferStorage is queued, its
+ * data copied when there is any.
+ *
+ * GetError is answered GL_NO_ERROR here when every command queued since the
+ * driver thread last answered it is one known to raise no error: a
+ * CreateBuffers or a name refill from here, or a BufferStorage validated here
+ * as bufferobj.c's validate_buffer_storage would (a name CreateBuffers just
+ * made, the core flags in a valid combination, at most 64 MiB). The error
+ * slot is one value that only GetError clears (_mesa_GetError), so that answer
+ * is the driver thread's own. Anything else, and every GetError inside
+ * Begin/End, asks the driver thread. What this does not foresee is an
+ * allocation failing there (GL_OUT_OF_MEMORY): gex_wgpu_resource_create
+ * refuses no buffer of 1 GiB or less, but its calloc and WebGPU's buffer can
+ * fail. */
+uint64_t _mesa_glthread_remote_answers[5];
+
+static bool
+glthread_local_geterror(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WINK_LOCAL_GETERROR", true);
+   return enabled;
+}
+
+static bool
+glthread_async_buffers(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WINK_ASYNC_BUFFERS", true);
+   return enabled;
+}
+
+bool
+_mesa_glthread_remote_GetError(struct gl_context *ctx, GLenum *ret)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   if (!glthread_local_geterror() || glthread->inside_begin_end)
+      return false;
+   if (glthread->cmd_seq - glthread->error_seq == glthread->error_safe) {
+      *ret = GL_NO_ERROR;
+      _mesa_glthread_remote_answers[0]++;
+      return true;
+   }
+   glthread->sync_why = "GetError";
+   *ret = _mesa_glthread_call_GetError(ctx);
+   /* Everything queued before it has run, and the slot is clear again. */
+   glthread->error_seq = glthread->cmd_seq;
+   glthread->error_safe = 0;
+   _mesa_glthread_remote_answers[1]++;
+   return true;
+}
+
+static void
+glthread_fresh_add(struct glthread_state *glthread, GLuint name)
+{
+   const unsigned cap = ARRAY_SIZE(glthread->fresh_names);
+   if (glthread->fresh_count == cap) {
+      /* The oldest is forgotten: its storage just stops being known safe. */
+      memmove(glthread->fresh_names, glthread->fresh_names + 1,
+              (cap - 1) * sizeof(GLuint));
+      glthread->fresh_count--;
+   }
+   glthread->fresh_names[glthread->fresh_count++] = name;
+}
+
+static bool
+glthread_fresh_take(struct glthread_state *glthread, GLuint name)
+{
+   for (unsigned i = 0; i < glthread->fresh_count; ++i) {
+      if (glthread->fresh_names[i] == name) {
+         glthread->fresh_names[i] = glthread->fresh_names[--glthread->fresh_count];
+         return true;
+      }
+   }
+   return false;
+}
+
+void
+_mesa_glthread_remote_forget_names(struct gl_context *ctx, GLsizei n,
+                                   const GLuint *names)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   for (GLsizei i = 0; names && i < n; ++i) {
+      glthread_fresh_take(glthread, names[i]);
+      /* A reserved name deleted before it was handed out is free again on
+       * the driver thread, which may give it out once more. */
+      for (unsigned j = 0; j < glthread->name_pool_count; ++j) {
+         if (glthread->name_pool[j] == names[i]) {
+            glthread->name_pool[j] = glthread->name_pool[--glthread->name_pool_count];
+            break;
+         }
+      }
+   }
+}
+
+struct glthread_names {
+   GLsizei n;
+   GLuint names[];
+};
+
+static void
+glthread_reserve_names_run(struct gl_context *ctx, void *data)
+{
+   struct glthread_names *r = data;
+   CALL_GenBuffers(ctx->Dispatch.Current, (r->n, r->names));
+}
+
+static void
+glthread_create_buffers_run(struct gl_context *ctx, void *data)
+{
+   _mesa_create_reserved_buffers(ctx, ((struct glthread_names *)data)->n,
+                                 ((struct glthread_names *)data)->names);
+   free(data);
+}
+
+bool
+_mesa_glthread_remote_CreateBuffers(struct gl_context *ctx, GLsizei n,
+                                    GLuint *buffers)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   const unsigned cap = ARRAY_SIZE(glthread->name_pool);
+   if (!glthread_async_buffers() || n <= 0 || (unsigned)n > cap || !buffers)
+      return false;
+   if (glthread->name_pool_count < (unsigned)n) {
+      const unsigned want = cap - glthread->name_pool_count;
+      struct glthread_names *r = malloc(sizeof(*r) + want * sizeof(GLuint));
+      if (!r)
+         return false;
+      r->n = want;
+      glthread->sync_why = "CreateBuffers (64 names)";
+      _mesa_glthread_call(ctx, glthread_reserve_names_run, r);
+      memcpy(glthread->name_pool + glthread->name_pool_count, r->names,
+             want * sizeof(GLuint));
+      glthread->name_pool_count = cap;
+      free(r);
+      glthread->error_safe++;   /* GenBuffers with n > 0 raises none */
+   }
+   struct glthread_names *c = malloc(sizeof(*c) + n * sizeof(GLuint));
+   if (!c)
+      return false;
+   c->n = n;
+   for (GLsizei i = 0; i < n; ++i) {
+      const GLuint name = glthread->name_pool[--glthread->name_pool_count];
+      buffers[i] = name;
+      c->names[i] = name;
+      glthread_fresh_add(glthread, name);
+   }
+   _mesa_glthread_call_async(ctx, glthread_create_buffers_run, c, NULL);
+   glthread->error_safe++;
+   _mesa_glthread_remote_answers[2]++;
+   return true;
+}
+
+struct glthread_buffer_storage {
+   GLuint target_or_name;
+   GLsizeiptr size;
+   GLbitfield flags;
+   bool named, has_data;
+   /* size bytes of data follow when has_data */
+};
+
+static void
+glthread_buffer_storage_run(struct gl_context *ctx, void *data)
+{
+   struct glthread_buffer_storage *s = data;
+   const void *bytes = s->has_data ? (const void *)(s + 1) : NULL;
+   if (s->named)
+      CALL_NamedBufferStorage(ctx->Dispatch.Current,
+                              (s->target_or_name, s->size, bytes, s->flags));
+   else
+      CALL_BufferStorage(ctx->Dispatch.Current,
+                         (s->target_or_name, s->size, bytes, s->flags));
+   free(s);
+}
+
+bool
+_mesa_glthread_remote_BufferStorage(struct gl_context *ctx,
+                                    GLuint target_or_name, GLsizeiptr size,
+                                    const GLvoid *data, GLbitfield flags,
+                                    bool named)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   const GLuint name = named ? target_or_name :
+                       target_or_name == GL_ARRAY_BUFFER ?
+                       glthread->CurrentArrayBufferName : 0;
+   /* Taken whichever way the call goes: after it the name may have storage. */
+   const bool fresh = name && glthread_fresh_take(glthread, name);
+   if (!glthread_async_buffers() || size <= 0 ||
+       (data && size > (16 << 20)))
+      return false;
+   struct glthread_buffer_storage *s =
+      malloc(sizeof(*s) + (data ? (size_t)size : 0));
+   if (!s)
+      return false;
+   s->target_or_name = target_or_name;
+   s->size = size;
+   s->flags = flags;
+   s->named = named;
+   s->has_data = data != NULL;
+   if (data)
+      memcpy(s + 1, data, (size_t)size);
+   _mesa_glthread_call_async(ctx, glthread_buffer_storage_run, s, NULL);
+   _mesa_glthread_remote_answers[3]++;
+
+   /* What the driver thread would refuse (validate_buffer_storage and
+    * inlined_buffer_storage, bufferobj.c), checked here; a call that passes
+    * can raise only GL_OUT_OF_MEMORY. Immutable is the fresh name's: it has
+    * had no storage call since CreateBuffers made it. */
+   const GLbitfield core = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT |
+                           GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT |
+                           GL_DYNAMIC_STORAGE_BIT | GL_CLIENT_STORAGE_BIT;
+   if (fresh &&
+       (ctx->API == API_OPENGL_CORE || ctx->API == API_OPENGL_COMPAT) &&
+       size <= (64 << 20) && !(flags & ~core) &&
+       (!(flags & GL_MAP_PERSISTENT_BIT) ||
+        (flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) &&
+       (!(flags & GL_MAP_COHERENT_BIT) || (flags & GL_MAP_PERSISTENT_BIT))) {
+      glthread->error_safe++;
+      _mesa_glthread_remote_answers[4]++;
+   }
    return true;
 }
 #endif

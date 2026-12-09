@@ -1502,6 +1502,19 @@ wink_swap_buffers(wink_surface *s)
                  "already signalled, %.2f waited for, %.2f timed out a frame "
                  "over 240 frames (WINK_ASYNC_FENCE)\n", fences[0] / 240.0,
                  fences[1] / 240.0, fences[2] / 240.0);
+         /* WINK_LOCAL_GETERROR, WINK_ASYNC_BUFFERS (glthread.c). */
+         static uint64_t last_answers[5];
+         uint64_t answers[5];
+         for (unsigned f = 0; f < 5; ++f) {
+            answers[f] = _mesa_glthread_remote_answers[f] - last_answers[f];
+            last_answers[f] = _mesa_glthread_remote_answers[f];
+         }
+         fprintf(stderr, "wink: GetError answered on the GL thread %.2f and "
+                 "asked of main %.2f a frame; CreateBuffers %.2f and "
+                 "BufferStorage %.2f a frame queued (%.2f known error-free) "
+                 "over 240 frames (WINK_LOCAL_GETERROR, WINK_ASYNC_BUFFERS)\n",
+                 answers[0] / 240.0, answers[1] / 240.0, answers[2] / 240.0,
+                 answers[3] / 240.0, answers[4] / 240.0);
          swap_wait_ns = 0;
          last_full_ns = full_ns;
          last_readbacks = readbacks;

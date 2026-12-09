@@ -248,6 +248,19 @@ struct glthread_state
    /* The GL function the next wait is for, named by the remote-call macros
     * and _mesa_glthread_finish_before; see _mesa_glthread_remote_census. */
    const char *sync_why;
+#if MESA_GLTHREAD_REMOTE
+   /* WINK_LOCAL_GETERROR (glthread.c): commands queued for, or run on, the
+    * driver thread so far; that count when the driver thread last answered
+    * GetError; and how many queued since are known to raise no error. */
+   uint32_t cmd_seq, error_seq, error_safe;
+   /* WINK_ASYNC_BUFFERS (glthread.c): buffer names glGenBuffers reserved on the
+    * driver thread, not yet handed out; and names CreateBuffers handed out that
+    * have had no storage yet. */
+   GLuint name_pool[64];
+   unsigned name_pool_count;
+   GLuint fresh_names[16];
+   unsigned fresh_count;
+#endif
 
    /** Display lists. */
    GLenum16 ListMode; /**< Zero if not inside display list, else list mode. */
@@ -401,6 +414,21 @@ bool _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
                                           GLbitfield flags, GLuint64 timeout,
                                           GLenum *ret);
 extern uint64_t _mesa_glthread_remote_fences[3];
+/* WINK_LOCAL_GETERROR / WINK_ASYNC_BUFFERS (glthread.c), on the application
+ * thread, called first by the generated marshal functions in remote mode:
+ * true when the call was answered or queued here. Counts: [0] GetError
+ * answered here, [1] GetError asked of the driver thread, [2] CreateBuffers
+ * queued, [3] BufferStorage queued, [4] of those known to raise no error. */
+bool _mesa_glthread_remote_GetError(struct gl_context *ctx, GLenum *ret);
+bool _mesa_glthread_remote_CreateBuffers(struct gl_context *ctx, GLsizei n,
+                                         GLuint *buffers);
+bool _mesa_glthread_remote_BufferStorage(struct gl_context *ctx,
+                                         GLuint target_or_name, GLsizeiptr size,
+                                         const GLvoid *data, GLbitfield flags,
+                                         bool named);
+void _mesa_glthread_remote_forget_names(struct gl_context *ctx, GLsizei n,
+                                        const GLuint *names);
+extern uint64_t _mesa_glthread_remote_answers[5];
 /* Counted by the copying draw paths: draws copied, and client arrays a copied
  * draw found no copy for and read live (must stay 0). */
 extern uint64_t _mesa_glthread_remote_copies;

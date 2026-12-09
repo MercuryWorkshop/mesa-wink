@@ -2013,6 +2013,30 @@ create_buffers(struct gl_context *ctx, GLsizei n, GLuint *buffers, bool dsa)
 }
 
 
+#if MESA_GLTHREAD_REMOTE
+/* glCreateBuffers for names glGenBuffers reserved earlier, on the driver
+ * thread of a remote context (glthread.c, WINK_ASYNC_BUFFERS): each gets the
+ * object glCreateBuffers would have made, in place of the reservation. */
+void
+_mesa_create_reserved_buffers(struct gl_context *ctx, GLsizei n,
+                              const GLuint *names)
+{
+   _mesa_HashLockMaybeLocked(&ctx->Shared->BufferObjects,
+                             ctx->BufferObjectsLocked);
+   unreference_zombie_buffers_for_ctx(ctx);
+   for (GLsizei i = 0; i < n; i++) {
+      struct gl_buffer_object *buf = new_gl_buffer_object(ctx, names[i]);
+      if (!buf) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCreateBuffers");
+         break;
+      }
+      _mesa_HashInsertLocked(&ctx->Shared->BufferObjects, names[i], buf);
+   }
+   _mesa_HashUnlockMaybeLocked(&ctx->Shared->BufferObjects,
+                               ctx->BufferObjectsLocked);
+}
+#endif
+
 static void
 create_buffers_err(struct gl_context *ctx, GLsizei n, GLuint *buffers, bool dsa)
 {

@@ -106,6 +106,9 @@ _mesa_glthread_allocate_command(struct gl_context *ctx,
       (struct marshal_cmd_base *)&next->buffer[glthread->used];
    glthread->used += num_elements;
    cmd_base->cmd_id = cmd_id;
+#if MESA_GLTHREAD_REMOTE
+   glthread->cmd_seq++;   /* WINK_LOCAL_GETERROR */
+#endif
    return cmd_base;
 }
 

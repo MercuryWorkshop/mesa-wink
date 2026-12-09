@@ -314,6 +314,11 @@ _mesa_glthread_DeleteBuffers(struct gl_context *ctx, GLsizei n,
    if (!buffers || n < 0)
       return;
 
+#if MESA_GLTHREAD_REMOTE
+   if (glthread->remote)
+      _mesa_glthread_remote_forget_names(ctx, n, buffers);
+#endif
+
    for (unsigned i = 0; i < n; i++) {
       GLuint id = buffers[i];
 
