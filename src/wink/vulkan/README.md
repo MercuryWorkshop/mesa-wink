@@ -706,6 +706,15 @@ enters its exports, on the main thread or on a worker that holds the
 canvas as an OffscreenCanvas. The swapchain is the canvas's size, and
 presenting ends the task: FIFO waits there for the next frame.
 
+Without JSPI, an application thread that never returns to its event loop
+(a game's) uses remote mode: wink's control queue carries every Vulkan
+call to the main thread, which owns the device and the canvas. Submits and
+presents are queued without waiting (`WINK_VK_ASYNC=0` makes them round
+trips again); waits for fences, semaphores and images sleep on the worker
+until the main thread retires work and notifies it; the swapchain takes
+the size the main thread last saw. `WINK_VK_CENSUS=1` logs, every 240
+presents, which calls still waited for the main thread.
+
 `wink/build.sh --test` runs `wvk_smoke` and `wvk_draw` in headless Chrome,
 with a generated shim standing in for the loader (`wink/test/vk`). By
 hand:
