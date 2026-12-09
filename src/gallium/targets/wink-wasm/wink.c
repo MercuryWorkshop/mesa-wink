@@ -48,6 +48,8 @@
 #include "util/u_inlines.h"
 #include "util/u_queue.h"
 #include "util/os_time.h"
+#include "util/u_debug.h"
+#include <assert.h>
 #include "gex_wgpu_public.h"
 
 #ifdef __EMSCRIPTEN__
@@ -141,6 +143,15 @@ static struct {
    /* Remote: wink's own calls, run on the main thread. */
    struct util_queue control;
 } wink;
+
+#ifdef WINK_HAVE_VULKAN
+void wvk_platform_set_remote(bool remote);
+static inline void
+wink_vk_set_remote(bool remote)
+{
+   wvk_platform_set_remote(remote);
+}
+#endif
 
 /* What is current is per thread, as GL's is. */
 static _Thread_local wink_context *tls_current;
@@ -448,6 +459,10 @@ wink_init(const wink_init_attribs *attribs)
          util_queue_destroy(&wink.control);
          wink.remote = false;
       }
+#ifdef WINK_HAVE_VULKAN
+      /* wvk: waits and acquires on the worker sleep for the main thread's notifications */
+      wink_vk_set_remote(wink.remote);
+#endif
    } else {
       status = init_here(&a);
    }
@@ -1515,6 +1530,365 @@ VkResult wvk_create_canvas_surface(VkInstance instance, const char *selector,
 
 #ifdef __EMSCRIPTEN_PTHREADS__
 #include "wink_vk_rpc.h"
+#endif
+#ifdef __EMSCRIPTEN_PTHREADS__
+
+/* Asynchronous submits and presents (wink_vk_rpc_gen.py's ASYNC): the
+ * application's arguments are copied into one allocation and queued for the
+ * main thread, and the worker goes on. The queue is in order, so whatever the
+ * worker calls next that reaches the main thread runs after them; what it
+ * waits for (fences, acquires) the main thread notifies (wvk_sync.c,
+ * wvk_wsi.c). The FIFO present's wait for the display then holds up the
+ * main thread, not the worker, which records the next frame meanwhile, at
+ * most as far ahead as the swapchain's images and the application's fences
+ * allow, and as the control queue's slots: a full queue blocks the worker. */
+
+VkResult wvk_swapchain_last_present_result(VkSwapchainKHR swapchain);
+
+struct wink_vk_async_job {
+   void (*run)(struct wink_vk_async_job *job);
+   PFN_vkVoidFunction target;
+   VkQueue queue;
+   uint32_t count;
+   void *info;
+   VkFence fence;
+   /* the copies follow */
+};
+
+static uint32_t wink_vk_async_submits, wink_vk_async_presents;
+
+static void
+wink_vk_async_execute(void *data, void *gdata, int thread_index)
+{
+   struct wink_vk_async_job *job = data;
+   job->run(job);
+}
+
+static void
+wink_vk_async_cleanup(void *data, void *gdata, int thread_index)
+{
+   free(data);
+}
+
+/* A bump allocator over one allocation sized by a first pass. */
+struct wink_vk_arena {
+   char *base;
+   size_t used, size;
+};
+
+static void *
+wink_vk_arena_copy(struct wink_vk_arena *arena, const void *src, size_t size)
+{
+   if (!size || !src)
+      return NULL;
+   const size_t at = (arena->used + 15) & ~(size_t)15;
+   arena->used = at + size;
+   if (!arena->base)
+      return NULL;
+   assert(arena->used <= arena->size);
+   memcpy(arena->base + at, src, size);
+   return arena->base + at;
+}
+
+/* WINK_VK_ASYNC=0: every submit and present waits for the main thread
+ * again, as before; for telling a bug of the asynchronous path apart. */
+static bool
+wink_vk_async_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WINK_VK_ASYNC", true);
+   return enabled;
+}
+
+static bool
+wink_vk_async_queue(struct wink_vk_async_job *job)
+{
+   if (!wink.remote || emscripten_is_main_browser_thread() || !wink_vk_async_enabled())
+      return false;
+   util_queue_add_job(&wink.control, job, NULL, wink_vk_async_execute, wink_vk_async_cleanup, 0);
+   return true;
+}
+
+/* vkQueueSubmit: VkSubmitInfo, with the timeline values its pNext may carry. */
+static bool
+wink_vk_copy_submits(struct wink_vk_arena *arena, uint32_t count, const VkSubmitInfo *src, VkSubmitInfo **out)
+{
+   VkSubmitInfo *dst = wink_vk_arena_copy(arena, src, sizeof(*src) * count);
+   for (uint32_t i = 0; i < count; ++i) {
+      const VkSubmitInfo *s = &src[i];
+      const void *next = NULL;
+      for (const VkBaseInStructure *ext = s->pNext; ext; ext = ext->pNext) {
+         if (ext->sType != VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO || next)
+            return false; /* an extension the copy does not know */
+         const VkTimelineSemaphoreSubmitInfo *t = (const void *)ext;
+         VkTimelineSemaphoreSubmitInfo *tc = wink_vk_arena_copy(arena, t, sizeof(*t));
+         const uint64_t *waits = wink_vk_arena_copy(arena, t->pWaitSemaphoreValues, sizeof(uint64_t) * t->waitSemaphoreValueCount);
+         const uint64_t *signals = wink_vk_arena_copy(arena, t->pSignalSemaphoreValues, sizeof(uint64_t) * t->signalSemaphoreValueCount);
+         if (tc) {
+            tc->pNext = NULL;
+            tc->pWaitSemaphoreValues = waits;
+            tc->pSignalSemaphoreValues = signals;
+         }
+         next = tc ? (const void *)tc : (const void *)1;
+      }
+      const VkSemaphore *wait = wink_vk_arena_copy(arena, s->pWaitSemaphores, sizeof(VkSemaphore) * s->waitSemaphoreCount);
+      const VkPipelineStageFlags *stages = wink_vk_arena_copy(arena, s->pWaitDstStageMask, sizeof(VkPipelineStageFlags) * s->waitSemaphoreCount);
+      const VkCommandBuffer *cmds = wink_vk_arena_copy(arena, s->pCommandBuffers, sizeof(VkCommandBuffer) * s->commandBufferCount);
+      const VkSemaphore *signal = wink_vk_arena_copy(arena, s->pSignalSemaphores, sizeof(VkSemaphore) * s->signalSemaphoreCount);
+      if (dst) {
+         dst[i].pNext = next;
+         dst[i].pWaitSemaphores = wait;
+         dst[i].pWaitDstStageMask = stages;
+         dst[i].pCommandBuffers = cmds;
+         dst[i].pSignalSemaphores = signal;
+      }
+   }
+   *out = dst;
+   return true;
+}
+
+static void
+wink_vk_async_run_submit(struct wink_vk_async_job *job)
+{
+   ((PFN_vkQueueSubmit)job->target)(job->queue, job->count, job->info, job->fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wink_vk_async_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
+{
+   struct wink_vk_arena arena = { 0 };
+   VkSubmitInfo *copy = NULL;
+   if (wink.remote && !emscripten_is_main_browser_thread() &&
+       wink_vk_copy_submits(&arena, submitCount, pSubmits, &copy)) {
+      arena.size = arena.used;
+      arena.used = 0;
+      struct wink_vk_async_job *job = malloc(sizeof(*job) + 16 + arena.size);
+      if (job) {
+         arena.base = (char *)(((uintptr_t)(job + 1) + 15) & ~(uintptr_t)15);
+         wink_vk_copy_submits(&arena, submitCount, pSubmits, &copy);
+         *job = (struct wink_vk_async_job){
+            .run = wink_vk_async_run_submit,
+            .target = (PFN_vkVoidFunction)p_atomic_read(&wink_vk_rpc_targets[WINK_VK_RPC_INDEX_vkQueueSubmit]),
+            .queue = queue, .count = submitCount, .info = copy, .fence = fence,
+         };
+         __atomic_add_fetch(&wink_vk_async_submits, 1, __ATOMIC_RELAXED);
+         if (wink_vk_async_queue(job))
+            return VK_SUCCESS;
+         free(job);
+      }
+   }
+   return wink_vk_rpc_vkQueueSubmit(queue, submitCount, pSubmits, fence);
+}
+
+/* vkQueueSubmit2: the infos' arrays, no extensions. */
+static bool
+wink_vk_copy_submits2(struct wink_vk_arena *arena, uint32_t count, const VkSubmitInfo2 *src, VkSubmitInfo2 **out)
+{
+   VkSubmitInfo2 *dst = wink_vk_arena_copy(arena, src, sizeof(*src) * count);
+   for (uint32_t i = 0; i < count; ++i) {
+      const VkSubmitInfo2 *s = &src[i];
+      if (s->pNext)
+         return false;
+      for (uint32_t j = 0; j < s->waitSemaphoreInfoCount; ++j)
+         if (s->pWaitSemaphoreInfos[j].pNext)
+            return false;
+      for (uint32_t j = 0; j < s->commandBufferInfoCount; ++j)
+         if (s->pCommandBufferInfos[j].pNext)
+            return false;
+      for (uint32_t j = 0; j < s->signalSemaphoreInfoCount; ++j)
+         if (s->pSignalSemaphoreInfos[j].pNext)
+            return false;
+      const VkSemaphoreSubmitInfo *wait = wink_vk_arena_copy(arena, s->pWaitSemaphoreInfos, sizeof(*wait) * s->waitSemaphoreInfoCount);
+      const VkCommandBufferSubmitInfo *cmds = wink_vk_arena_copy(arena, s->pCommandBufferInfos, sizeof(*cmds) * s->commandBufferInfoCount);
+      const VkSemaphoreSubmitInfo *signal = wink_vk_arena_copy(arena, s->pSignalSemaphoreInfos, sizeof(*signal) * s->signalSemaphoreInfoCount);
+      if (dst) {
+         dst[i].pWaitSemaphoreInfos = wait;
+         dst[i].pCommandBufferInfos = cmds;
+         dst[i].pSignalSemaphoreInfos = signal;
+      }
+   }
+   *out = dst;
+   return true;
+}
+
+static void
+wink_vk_async_run_submit2(struct wink_vk_async_job *job)
+{
+   ((PFN_vkQueueSubmit2)job->target)(job->queue, job->count, job->info, job->fence);
+}
+
+static VkResult
+wink_vk_async_submit2(int index, VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+   struct wink_vk_arena arena = { 0 };
+   VkSubmitInfo2 *copy = NULL;
+   if (!wink.remote || emscripten_is_main_browser_thread() ||
+       !wink_vk_copy_submits2(&arena, submitCount, pSubmits, &copy))
+      return VK_INCOMPLETE; /* the caller goes synchronous */
+   arena.size = arena.used;
+   arena.used = 0;
+   struct wink_vk_async_job *job = malloc(sizeof(*job) + 16 + arena.size);
+   if (!job)
+      return VK_INCOMPLETE;
+   arena.base = (char *)(((uintptr_t)(job + 1) + 15) & ~(uintptr_t)15);
+   wink_vk_copy_submits2(&arena, submitCount, pSubmits, &copy);
+   *job = (struct wink_vk_async_job){
+      .run = wink_vk_async_run_submit2,
+      .target = (PFN_vkVoidFunction)p_atomic_read(&wink_vk_rpc_targets[index]),
+      .queue = queue, .count = submitCount, .info = copy, .fence = fence,
+   };
+   __atomic_add_fetch(&wink_vk_async_submits, 1, __ATOMIC_RELAXED);
+   if (wink_vk_async_queue(job))
+      return VK_SUCCESS;
+   free(job);
+   return VK_INCOMPLETE;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wink_vk_async_vkQueueSubmit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+   if (wink_vk_async_submit2(WINK_VK_RPC_INDEX_vkQueueSubmit2, queue, submitCount, pSubmits, fence) == VK_SUCCESS)
+      return VK_SUCCESS;
+   return wink_vk_rpc_vkQueueSubmit2(queue, submitCount, pSubmits, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wink_vk_async_vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+   if (wink_vk_async_submit2(WINK_VK_RPC_INDEX_vkQueueSubmit2KHR, queue, submitCount, pSubmits, fence) == VK_SUCCESS)
+      return VK_SUCCESS;
+   return wink_vk_rpc_vkQueueSubmit2KHR(queue, submitCount, pSubmits, fence);
+}
+
+/* vkQueuePresentKHR: the semaphores, swapchains and indices, and of
+ * VK_KHR_swapchain_maintenance1 the present modes and fences wvk reads. The
+ * results are the last present's: this one's are not known yet. */
+static bool
+wink_vk_copy_present(struct wink_vk_arena *arena, const VkPresentInfoKHR *src, VkPresentInfoKHR **out)
+{
+   VkPresentInfoKHR *dst = wink_vk_arena_copy(arena, src, sizeof(*src));
+   const void *chain = NULL;
+   for (const VkBaseInStructure *ext = src->pNext; ext; ext = ext->pNext) {
+      void *copy = NULL;
+      switch ((int)ext->sType) {
+      case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR: {
+         const VkSwapchainPresentModeInfoKHR *m = (const void *)ext;
+         VkSwapchainPresentModeInfoKHR *mc = wink_vk_arena_copy(arena, m, sizeof(*m));
+         const VkPresentModeKHR *modes = wink_vk_arena_copy(arena, m->pPresentModes, sizeof(VkPresentModeKHR) * m->swapchainCount);
+         if (mc)
+            mc->pPresentModes = modes;
+         copy = mc;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR: {
+         const VkSwapchainPresentFenceInfoKHR *f = (const void *)ext;
+         VkSwapchainPresentFenceInfoKHR *fc = wink_vk_arena_copy(arena, f, sizeof(*f));
+         const VkFence *fences = wink_vk_arena_copy(arena, f->pFences, sizeof(VkFence) * f->swapchainCount);
+         if (fc)
+            fc->pFences = fences;
+         copy = fc;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR:
+      case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+         /* wvk presents the whole image and keeps no ids: drop them */
+         continue;
+      default:
+         return false;
+      }
+      if (copy) {
+         ((VkBaseOutStructure *)copy)->pNext = (void *)chain;
+         chain = copy;
+      }
+   }
+   const VkSemaphore *wait = wink_vk_arena_copy(arena, src->pWaitSemaphores, sizeof(VkSemaphore) * src->waitSemaphoreCount);
+   const VkSwapchainKHR *swapchains = wink_vk_arena_copy(arena, src->pSwapchains, sizeof(VkSwapchainKHR) * src->swapchainCount);
+   const uint32_t *indices = wink_vk_arena_copy(arena, src->pImageIndices, sizeof(uint32_t) * src->swapchainCount);
+   if (dst) {
+      dst->pNext = chain;
+      dst->pWaitSemaphores = wait;
+      dst->pSwapchains = swapchains;
+      dst->pImageIndices = indices;
+      dst->pResults = NULL;
+   }
+   *out = dst;
+   return true;
+}
+
+static void
+wink_vk_async_run_present(struct wink_vk_async_job *job)
+{
+   ((PFN_vkQueuePresentKHR)job->target)(job->queue, job->info);
+}
+
+static void wink_vk_census(void);
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wink_vk_async_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   struct wink_vk_arena arena = { 0 };
+   VkPresentInfoKHR *copy = NULL;
+   if (wink.remote && !emscripten_is_main_browser_thread() &&
+       wink_vk_copy_present(&arena, pPresentInfo, &copy)) {
+      arena.size = arena.used;
+      arena.used = 0;
+      struct wink_vk_async_job *job = malloc(sizeof(*job) + 16 + arena.size);
+      if (job) {
+         arena.base = (char *)(((uintptr_t)(job + 1) + 15) & ~(uintptr_t)15);
+         wink_vk_copy_present(&arena, pPresentInfo, &copy);
+         *job = (struct wink_vk_async_job){
+            .run = wink_vk_async_run_present,
+            .target = (PFN_vkVoidFunction)p_atomic_read(&wink_vk_rpc_targets[WINK_VK_RPC_INDEX_vkQueuePresentKHR]),
+            .queue = queue, .info = copy,
+         };
+         VkResult result = VK_SUCCESS;
+         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
+            const VkResult r = wvk_swapchain_last_present_result(pPresentInfo->pSwapchains[i]);
+            if (pPresentInfo->pResults)
+               pPresentInfo->pResults[i] = r;
+            if (r < 0 || (result == VK_SUCCESS && r != VK_SUCCESS))
+               result = r;
+         }
+         if (wink_vk_async_queue(job)) {
+            __atomic_add_fetch(&wink_vk_async_presents, 1, __ATOMIC_RELAXED);
+            wink_vk_census();
+            return result;
+         }
+         free(job);
+      }
+   }
+   return wink_vk_rpc_vkQueuePresentKHR(queue, pPresentInfo);
+}
+
+/* WINK_VK_CENSUS=1: every 240 presents, which entrypoints still waited for
+ * the main thread, a frame, and how many submits and presents did not. */
+static void
+wink_vk_census(void)
+{
+   static int enabled = -1;
+   static uint32_t presents;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WINK_VK_CENSUS", false);
+   if (!enabled || ++presents < 240)
+      return;
+   char line[2048];
+   size_t len = 0;
+   uint32_t total = 0;
+   for (unsigned i = 0; i < WINK_VK_RPC_COUNT; ++i) {
+      const uint32_t calls = __atomic_exchange_n(&wink_vk_rpc_calls[i], 0, __ATOMIC_RELAXED);
+      if (!calls)
+         continue;
+      total += calls;
+      if (len < sizeof(line) - 64)
+         len += snprintf(line + len, sizeof(line) - len, "%s%s %.2f", len ? ", " : "", wink_vk_rpc_names[i], calls / (double)presents);
+   }
+   fprintf(stderr, "wink: Vulkan waited for the main thread %.2f times a frame over %u presents (%s); %.2f submits and "
+           "%.2f presents a frame queued without waiting\n", total / (double)presents, presents, len ? line : "none",
+           __atomic_exchange_n(&wink_vk_async_submits, 0, __ATOMIC_RELAXED) / (double)presents,
+           __atomic_exchange_n(&wink_vk_async_presents, 0, __ATOMIC_RELAXED) / (double)presents);
+   presents = 0;
+}
 #endif
 
 WINK_EXPORT wink_vk_void_function

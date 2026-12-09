@@ -54,6 +54,9 @@ struct wvk_queue {
 
    uint64_t submitted;
    uint64_t completed;
+   /* Bumped (wvk_platform_notify) whenever a submit retires or a sync is
+    * signaled or made pending: what a waiting worker sleeps on. */
+   uint32_t progress;
 
    struct wvk_pending_submit pending[WVK_MAX_PENDING_SUBMITS];
    uint32_t pending_first;
@@ -69,7 +72,8 @@ wvk_queue_device(struct wvk_queue *queue)
 static inline uint64_t
 wvk_queue_completed(struct wvk_queue *queue)
 {
-   return p_atomic_read(&queue->completed);
+   /* Acquire: a retired submit's readbacks are in the host copies. */
+   return __atomic_load_n(&queue->completed, __ATOMIC_ACQUIRE);
 }
 
 VkResult wvk_queue_init(struct wvk_device *dev, struct wvk_queue *queue,

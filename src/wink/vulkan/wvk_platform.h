@@ -51,4 +51,19 @@ void wvk_platform_surface_present(WGPUSurface surface);
  * for the canvas to present, and FIFO waits for the next frame there. */
 void wvk_platform_present_yield(bool fifo);
 
+/* Remote mode (libwink's WINK_INIT_GL_ON_MAIN_THREAD): the driver and its
+ * WebGPU objects live on the main thread, which runs every entrypoint that
+ * touches them; the application's worker runs the ones that never do
+ * (LOCAL in wink_vk_rpc_gen.py) itself, waits included. Such a wait cannot
+ * drive WebGPU: it sleeps on a word the main thread bumps whenever a submit
+ * retires, or a sync is signaled or made pending. */
+extern bool wvk_platform_remote;
+void wvk_platform_set_remote(bool remote);
+/* On a worker in remote mode, i.e. not the thread that owns the driver. */
+bool wvk_platform_is_worker(void);
+/* Bump `word` and wake whoever sleeps on it. Any thread. */
+void wvk_platform_notify(uint32_t *word);
+/* Sleep until `word` is no longer `seen`, or `timeout_ns` passes. Worker only. */
+void wvk_platform_wait_word(uint32_t *word, uint32_t seen, uint64_t timeout_ns);
+
 #endif

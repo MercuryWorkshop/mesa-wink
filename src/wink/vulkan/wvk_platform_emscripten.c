@@ -11,7 +11,9 @@
 #include "wvk_instance.h"
 #include "wvk_wsi.h"
 
+#include <limits.h>
 #include <math.h>
+#include <emscripten/threading.h>
 
 /* In library_wink.js. wvk_js_wait is a WebAssembly.Suspending import: the
  * call that leads here has to be under WebAssembly.promising. */
@@ -56,6 +58,43 @@ void
 wvk_platform_signal(void)
 {
    wvk_js_signal();
+}
+
+bool wvk_platform_remote;
+
+PUBLIC void
+wvk_platform_set_remote(bool remote)
+{
+   wvk_platform_remote = remote;
+}
+
+bool
+wvk_platform_is_worker(void)
+{
+#ifdef __EMSCRIPTEN_PTHREADS__
+   return wvk_platform_remote && !emscripten_is_main_browser_thread();
+#else
+   return false;
+#endif
+}
+
+void
+wvk_platform_notify(uint32_t *word)
+{
+   __atomic_add_fetch(word, 1, __ATOMIC_SEQ_CST);
+#ifdef __EMSCRIPTEN_PTHREADS__
+   emscripten_futex_wake(word, INT_MAX);
+#endif
+}
+
+void
+wvk_platform_wait_word(uint32_t *word, uint32_t seen, uint64_t timeout_ns)
+{
+#ifdef __EMSCRIPTEN_PTHREADS__
+   if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != seen)
+      return;
+   emscripten_futex_wait(word, seen, timeout_ns == UINT64_MAX ? INFINITY : timeout_ns / 1e6);
+#endif
 }
 
 void

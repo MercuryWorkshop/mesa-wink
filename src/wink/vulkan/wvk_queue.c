@@ -30,6 +30,23 @@ pending_at(struct wvk_queue *queue, uint32_t i)
 
 /* webgpu.h gave the callback a message in mid-2025, in the same revision that
  * moved the per-stage storage limits to WGPUCompatibilityModeLimits. */
+static bool retire_oldest(struct wvk_queue *queue);
+
+/* From a callback, on the thread that owns the driver: retire what is done,
+ * unless a waiter there holds the queue (it retires once its wait returns).
+ * In remote mode nothing else on the main thread would: the application
+ * waits on its worker (wvk_sync_wait_many). */
+static void
+try_retire(struct wvk_queue *queue)
+{
+   _simple_mtx_init_with_once(&queue->lock);
+   if (mtx_trylock(&queue->lock.mtx) != thrd_success)
+      return;
+   while (retire_oldest(queue))
+      ;
+   mtx_unlock(&queue->lock.mtx);
+}
+
 static void
 #ifdef WGPU_COMPATIBILITY_MODE_LIMITS_INIT
 on_work_done(WGPUQueueWorkDoneStatus status, WGPUStringView message, void *userdata1, void *userdata2)
@@ -43,19 +60,21 @@ on_work_done(WGPUQueueWorkDoneStatus status, void *userdata1, void *userdata2)
       vk_device_set_lost(&wvk_queue_device(queue)->vk, "queue work failed");
    p->done = true;
    wvk_platform_signal();
+   try_retire(queue);
 }
 
 static void
 on_mapped(WGPUMapAsyncStatus status, WGPUStringView message, void *userdata1, void *userdata2)
 {
    struct wvk_readback *rb = userdata1;
-   (void)userdata2;
    rb->mapped = true;
    if (status != WGPUMapAsyncStatus_Success) {
       rb->failed = true;
       mesa_loge("wvk: reading host-visible memory back failed: %.*s", wvk_sv_len(message), message.data);
    }
    wvk_platform_signal();
+   if (userdata2)
+      try_retire(userdata2);
 }
 
 /* The oldest submit is done if its work is, and every readback mapped:
@@ -85,10 +104,12 @@ retire_oldest(struct wvk_queue *queue)
    free(p->readbacks);
    p->readbacks = NULL;
    p->readback_count = 0;
-   /* In order, so this is a high-water mark. */
-   p_atomic_set(&queue->completed, p->serial);
+   /* In order, so this is a high-water mark. Release: the readbacks above
+    * are in the host copies before a waiter on another thread sees it. */
+   __atomic_store_n(&queue->completed, p->serial, __ATOMIC_RELEASE);
    queue->pending_first = (queue->pending_first + 1) % WVK_MAX_PENDING_SUBMITS;
    --queue->pending_count;
+   wvk_platform_notify(&queue->progress);
    return true;
 }
 
@@ -201,6 +222,7 @@ wvk_queue_commit(struct wvk_queue *queue, uint64_t serial,
       map.mode = wvk_platform_callback_mode();
       map.callback = on_mapped;
       map.userdata1 = &readbacks[i];
+      map.userdata2 = queue;
       readbacks[i].future = wgpuBufferMapAsync(readbacks[i].staging, WGPUMapMode_Read, 0,
                                                readbacks[i].size, map);
    }
@@ -234,6 +256,8 @@ wvk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          result = vk_sync_signal(&dev->vk, sync, submit->signals[i].signal_value);
    }
    simple_mtx_unlock(&queue->submit_lock);
+   /* A worker waiting for these to be pending (VK_SYNC_WAIT_PENDING) */
+   wvk_platform_notify(&queue->progress);
    return result;
 }
 

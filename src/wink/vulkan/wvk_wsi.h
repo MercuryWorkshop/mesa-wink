@@ -51,6 +51,9 @@ struct wvk_surface {
    bool has_source;
    /* A canvas's, whose size the swapchain has to have. */
    bool canvas;
+   /* Its size as the owning thread last read it (width << 32 | height, 0 if
+    * never): what a worker in remote mode, which cannot ask, goes by. */
+   uint64_t extent_cache;
 
    /* The swapchain the surface is configured for: the newest one. */
    struct wvk_swapchain *swapchain;
@@ -101,8 +104,18 @@ struct wvk_swapchain {
    uint32_t image_count;
    uint32_t next;
    VkImage images[16];
+   /* Set by an acquire, which in remote mode runs on the application's
+    * worker, and cleared by the present, on the owning thread. */
    bool acquired[16];
+   /* Bumped (wvk_platform_notify) when a present gives an image back. */
+   uint32_t released;
+   /* What the last present returned, which an asynchronous present (libwink)
+    * reports for the next one. */
+   VkResult last_result;
 };
+
+/* The result of the last present to this swapchain (any thread). */
+VkResult wvk_swapchain_last_present_result(VkSwapchainKHR swapchain);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(wvk_swapchain, base, VkSwapchainKHR, VK_OBJECT_TYPE_SWAPCHAIN_KHR)
 

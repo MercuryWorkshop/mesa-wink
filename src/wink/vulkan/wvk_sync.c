@@ -10,13 +10,22 @@
 
 #include "util/os_time.h"
 
+/* signaled and serial are written on the thread that owns the driver and,
+ * in remote mode, read (and host-signaled) on the application's worker. */
 static VkResult
 wvk_sync_init(struct vk_device *device, struct vk_sync *vk_sync, uint64_t initial_value)
 {
    struct wvk_sync *sync = container_of(vk_sync, struct wvk_sync, base);
-   sync->signaled = initial_value != 0;
-   sync->serial = 0;
+   __atomic_store_n(&sync->serial, 0, __ATOMIC_RELAXED);
+   __atomic_store_n(&sync->signaled, initial_value != 0, __ATOMIC_RELEASE);
    return VK_SUCCESS;
+}
+
+static void
+notify_waiters(struct vk_device *vk_device)
+{
+   struct wvk_device *dev = container_of(vk_device, struct wvk_device, vk);
+   wvk_platform_notify(&dev->queue.progress);
 }
 
 static void
@@ -28,8 +37,9 @@ static VkResult
 wvk_sync_signal(struct vk_device *device, struct vk_sync *vk_sync, uint64_t value)
 {
    struct wvk_sync *sync = container_of(vk_sync, struct wvk_sync, base);
-   sync->signaled = true;
-   sync->serial = 0;
+   __atomic_store_n(&sync->serial, 0, __ATOMIC_RELAXED);
+   __atomic_store_n(&sync->signaled, true, __ATOMIC_RELEASE);
+   notify_waiters(device);
    return VK_SUCCESS;
 }
 
@@ -37,8 +47,8 @@ static VkResult
 wvk_sync_reset(struct vk_device *device, struct vk_sync *vk_sync)
 {
    struct wvk_sync *sync = container_of(vk_sync, struct wvk_sync, base);
-   sync->signaled = false;
-   sync->serial = 0;
+   __atomic_store_n(&sync->signaled, false, __ATOMIC_RELAXED);
+   __atomic_store_n(&sync->serial, 0, __ATOMIC_RELEASE);
    return VK_SUCCESS;
 }
 
@@ -47,18 +57,50 @@ wvk_sync_set_pending(struct vk_sync *vk_sync, uint64_t serial)
 {
    struct wvk_sync *sync = container_of(vk_sync, struct wvk_sync, base);
    assert(wvk_sync_is_wvk(vk_sync));
-   sync->signaled = false;
-   sync->serial = serial;
+   __atomic_store_n(&sync->signaled, false, __ATOMIC_RELAXED);
+   __atomic_store_n(&sync->serial, serial, __ATOMIC_RELEASE);
 }
 
 static bool
 is_done(struct wvk_queue *queue, const struct wvk_sync *sync, bool pending_is_enough)
 {
-   if (sync->signaled)
+   if (__atomic_load_n(&sync->signaled, __ATOMIC_ACQUIRE))
       return true;
-   if (!sync->serial)
+   const uint64_t serial = __atomic_load_n(&sync->serial, __ATOMIC_ACQUIRE);
+   if (!serial)
       return false;
-   return pending_is_enough || wvk_queue_completed(queue) >= sync->serial;
+   return pending_is_enough || wvk_queue_completed(queue) >= serial;
+}
+
+/* Remote mode, on the application's worker: the main thread drives WebGPU and
+ * retires submits (try_retire, in wvk_queue.c); sleep until it makes progress.
+ * No round trip to the main thread, and no polling. */
+static VkResult
+wait_many_on_worker(struct wvk_device *dev, uint32_t wait_count, const struct vk_sync_wait *waits,
+                    bool any, bool pending, uint64_t abs_timeout_ns)
+{
+   for (;;) {
+      const uint32_t seen = __atomic_load_n(&dev->queue.progress, __ATOMIC_ACQUIRE);
+      uint32_t done = 0;
+      for (uint32_t i = 0; i < wait_count; ++i) {
+         const struct wvk_sync *sync = container_of(waits[i].sync, struct wvk_sync, base);
+         if (is_done(&dev->queue, sync, pending)) {
+            if (any)
+               return VK_SUCCESS;
+            ++done;
+         }
+      }
+      if (done == wait_count)
+         return VK_SUCCESS;
+      if (vk_device_is_lost(&dev->vk))
+         return VK_ERROR_DEVICE_LOST;
+      const uint64_t now = os_time_get_nano();
+      if (now >= abs_timeout_ns)
+         return VK_TIMEOUT;
+      /* Wake at least every 50 ms anyway, in case something changed without a notify. */
+      const uint64_t left = abs_timeout_ns - now;
+      wvk_platform_wait_word(&dev->queue.progress, seen, MIN2(left, 50ull * 1000 * 1000));
+   }
 }
 
 static VkResult
@@ -69,6 +111,9 @@ wvk_sync_wait_many(struct vk_device *vk_device, uint32_t wait_count,
    struct wvk_device *dev = container_of(vk_device, struct wvk_device, vk);
    const bool any = flags & VK_SYNC_WAIT_ANY;
    const bool pending = flags & VK_SYNC_WAIT_PENDING;
+
+   if (wvk_platform_is_worker())
+      return wait_many_on_worker(dev, wait_count, waits, any, pending, abs_timeout_ns);
 
    /* GetFenceStatus and zero-timeout waits must advance completion too.
     * Native callbacks are WaitAnyOnly, and retiring a submit publishes its

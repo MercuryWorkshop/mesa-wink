@@ -285,8 +285,19 @@ surface_current_extent(const struct wvk_surface *surface)
        x11_window_extent(surface->icd.xlib.window, &extent))
       return extent;
 #endif
-   if (surface->canvas && wvk_platform_surface_extent(surface->wgpu, &extent))
-      return extent;
+   if (surface->canvas) {
+      /* A worker in remote mode cannot read the canvas: the size the owning
+       * thread saw last, which it reads at least once a present. */
+      if (wvk_platform_is_worker()) {
+         const uint64_t cached = __atomic_load_n(&surface->extent_cache, __ATOMIC_ACQUIRE);
+         if (cached)
+            return (VkExtent2D){ (uint32_t)(cached >> 32), (uint32_t)cached };
+      } else if (wvk_platform_surface_extent(surface->wgpu, &extent)) {
+         __atomic_store_n(&((struct wvk_surface *)surface)->extent_cache,
+                          (uint64_t)extent.width << 32 | extent.height, __ATOMIC_RELEASE);
+         return extent;
+      }
+   }
    return (VkExtent2D){ UINT32_MAX, UINT32_MAX };
 }
 
@@ -818,18 +829,32 @@ wvk_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAcq
 
    /* Round robin, over what is not acquired: an image is ready as soon as
     * it was presented, as the copy out of it is queued before anything
-    * else that uses it. */
+    * else that uses it. In remote mode this runs on the application's worker
+    * and the present that gives an image back on the main thread, maybe
+    * still queued: wait for it, as long as the timeout allows. */
+   const uint64_t deadline = os_time_get_absolute_timeout(pAcquireInfo->timeout);
    uint32_t index = UINT32_MAX;
-   for (uint32_t i = 0; i < sc->image_count; ++i) {
-      const uint32_t candidate = (sc->next + i) % sc->image_count;
-      if (!sc->acquired[candidate]) {
-         index = candidate;
-         break;
+   for (;;) {
+      const uint32_t seen = __atomic_load_n(&sc->released, __ATOMIC_ACQUIRE);
+      for (uint32_t i = 0; i < sc->image_count; ++i) {
+         const uint32_t candidate = (sc->next + i) % sc->image_count;
+         if (!__atomic_load_n(&sc->acquired[candidate], __ATOMIC_ACQUIRE)) {
+            index = candidate;
+            break;
+         }
       }
+      if (index != UINT32_MAX)
+         break;
+      if (!wvk_platform_is_worker() || !pAcquireInfo->timeout)
+         return pAcquireInfo->timeout ? VK_TIMEOUT : VK_NOT_READY;
+      const uint64_t now = os_time_get_nano();
+      if (now >= deadline)
+         return VK_TIMEOUT;
+      wvk_platform_wait_word(&sc->released, seen, MIN2(deadline - now, 50ull * 1000 * 1000));
+      if (vk_device_is_lost(&dev->vk))
+         return VK_ERROR_DEVICE_LOST;
    }
-   if (index == UINT32_MAX)
-      return pAcquireInfo->timeout ? VK_TIMEOUT : VK_NOT_READY;
-   sc->acquired[index] = true;
+   __atomic_store_n(&sc->acquired[index], true, __ATOMIC_RELEASE);
    sc->next = (index + 1) % sc->image_count;
 
    if (semaphore) {
@@ -1028,7 +1053,8 @@ wvk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       VK_FROM_HANDLE(wvk_image, image, sc->images[index]);
       struct wvk_surface *surface = sc->surface;
 
-      sc->acquired[index] = false;
+      __atomic_store_n(&sc->acquired[index], false, __ATOMIC_RELEASE);
+      wvk_platform_notify(&sc->released);
       if (modes && i < modes->swapchainCount && modes->pPresentModes[i] != sc->present_mode) {
          sc->present_mode = modes->pPresentModes[i];
          sc->fifo = sc->present_mode == VK_PRESENT_MODE_FIFO_KHR ||
@@ -1096,6 +1122,7 @@ wvk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       }
       if (pPresentInfo->pResults)
          pPresentInfo->pResults[i] = results[i];
+      __atomic_store_n(&sc->last_result, results[i], __ATOMIC_RELEASE);
       result = worse(result, results[i]);
    }
    STACK_ARRAY_FINISH(results);
@@ -1117,4 +1144,15 @@ wvk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    }
    wvk_platform_present_yield(fifo);
    return result;
+}
+
+PUBLIC VkResult
+wvk_swapchain_last_present_result(VkSwapchainKHR swapchain)
+{
+   VK_FROM_HANDLE(wvk_swapchain, sc, swapchain);
+   if (!sc)
+      return VK_SUCCESS;
+   if (__atomic_load_n(&sc->retired, __ATOMIC_ACQUIRE))
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   return __atomic_load_n(&sc->last_result, __ATOMIC_ACQUIRE);
 }
