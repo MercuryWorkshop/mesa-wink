@@ -2,6 +2,8 @@
 #ifndef GEX_WGPU_PUBLIC_H
 #define GEX_WGPU_PUBLIC_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <webgpu/webgpu.h>
 
 struct pipe_screen;
@@ -29,6 +31,21 @@ WGPUDevice gex_wgpu_screen_device(struct pipe_screen *screen);
  * context does not make it take the device lock. Called before the first
  * context is made. */
 void gex_wgpu_screen_one_thread(struct pipe_screen *screen);
+
+/* Prints the WebGPU calls a frame the driver made since the last call, over
+ * `frames` frames (one line on stderr). */
+void gex_wgpu_call_census(unsigned frames);
+
+/* A buffer's CPU copy made by someone else (glthread's WINK_ASYNC_MAP): the
+ * bytes and alignment the driver would allocate for a buffer of `size`
+ * bytes, and, on the driver's thread, the copy taken over -- `mem` from
+ * align_calloc, which the driver frees with the buffer. False, leaving `mem`
+ * to the caller, if the buffer has a copy or contents already. */
+size_t gex_wgpu_buffer_shadow_bytes(size_t size);
+unsigned gex_wgpu_buffer_shadow_align(void);
+struct pipe_resource;
+bool gex_wgpu_buffer_adopt_shadow(struct pipe_resource *resource, void *mem,
+                                  size_t capacity);
 
 /* A screen for an ordinary desktop application: creates a device from native
  * Dawn and presents through Mesa's software winsys. Declared here rather than

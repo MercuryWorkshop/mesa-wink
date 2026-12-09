@@ -403,6 +403,13 @@ init_here(const wink_init_attribs *a)
       wgpuDeviceRelease(device);
       return WINK_ERROR_NO_WEBGPU;
    }
+#if MESA_GLTHREAD_REMOTE
+   /* WINK_ASYNC_MAP (glthread.c): gex takes a buffer's CPU copy from the
+    * GL thread. */
+   _mesa_glthread_remote_shadow_bytes = gex_wgpu_buffer_shadow_bytes;
+   _mesa_glthread_remote_shadow_align = gex_wgpu_buffer_shadow_align();
+   _mesa_glthread_remote_adopt_shadow = gex_wgpu_buffer_adopt_shadow;
+#endif
    wink.fscreen.get_param = get_frontend_param;
    wink.fscreen.set_background_context = set_background_context;
    wink.fscreen.get_egl_image = get_egl_image;
@@ -1479,7 +1486,7 @@ wink_swap_buffers(wink_surface *s)
          const uint64_t readbacks = gex_wgpu_readbacks;
          const uint64_t kicks = tls_current->st->ctx->GLThread.queue.kicks;
          fprintf(stderr, "wink: the GL thread waited for the main thread %.1f "
-                 "times a frame over 240 frames (%s); %.1f client-array draws "
+                 "times a frame over 240 frames (%s, in ms all told); %.1f client-array draws "
                  "and %.1f big buffer uploads (%" PRIu64 " KiB in all) a frame "
                  "copied instead, %u read live; blocked %.2f ms a frame on the "
                  "swap, %.2f on a full queue of %d batches; %.2f GPU readbacks "
@@ -1502,19 +1509,27 @@ wink_swap_buffers(wink_surface *s)
                  "already signalled, %.2f waited for, %.2f timed out a frame "
                  "over 240 frames (WINK_ASYNC_FENCE)\n", fences[0] / 240.0,
                  fences[1] / 240.0, fences[2] / 240.0);
-         /* WINK_LOCAL_GETERROR, WINK_ASYNC_BUFFERS (glthread.c). */
-         static uint64_t last_answers[5];
-         uint64_t answers[5];
-         for (unsigned f = 0; f < 5; ++f) {
+         /* WINK_LOCAL_GETERROR, WINK_ASYNC_BUFFERS, WINK_ASYNC_MAP
+          * (glthread.c). */
+         static uint64_t last_answers[9];
+         uint64_t answers[9];
+         for (unsigned f = 0; f < 9; ++f) {
             answers[f] = _mesa_glthread_remote_answers[f] - last_answers[f];
             last_answers[f] = _mesa_glthread_remote_answers[f];
          }
          fprintf(stderr, "wink: GetError answered on the GL thread %.2f and "
                  "asked of main %.2f a frame; CreateBuffers %.2f and "
-                 "BufferStorage %.2f a frame queued (%.2f known error-free) "
-                 "over 240 frames (WINK_LOCAL_GETERROR, WINK_ASYNC_BUFFERS)\n",
+                 "BufferStorage %.2f a frame queued (%.2f known error-free); "
+                 "MapNamedBufferRange answered on the GL thread %.2f a frame, "
+                 "%llu of those not the driver's (must be 0); GetError "
+                 "answered without waiting %.2f a frame, %llu errors that "
+                 "answer hid, over 240 frames (WINK_LOCAL_GETERROR, "
+                 "WINK_ASYNC_BUFFERS, WINK_ASYNC_MAP, WINK_GETERROR_NOWAIT)\n",
                  answers[0] / 240.0, answers[1] / 240.0, answers[2] / 240.0,
-                 answers[3] / 240.0, answers[4] / 240.0);
+                 answers[3] / 240.0, answers[4] / 240.0, answers[5] / 240.0,
+                 (unsigned long long)answers[6], answers[7] / 240.0,
+                 (unsigned long long)answers[8]);
+         gex_wgpu_call_census(240);
          swap_wait_ns = 0;
          last_full_ns = full_ns;
          last_readbacks = readbacks;
@@ -1878,7 +1893,7 @@ wink_vk_async_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentI
  * the main thread, a frame, and how many submits and presents did not; and
  * how long the worker slept waiting for the GPU (wvk_sync.c), which a submit
  * reaches only once main has heard wgpuQueueOnSubmittedWorkDone. */
-extern uint64_t wvk_worker_wait_ns, wvk_worker_waits;
+extern uint64_t wvk_worker_wait_ns, wvk_worker_waits, wvk_early_retires;
 
 static void
 wink_vk_census(void)
@@ -1905,8 +1920,10 @@ wink_vk_census(void)
            __atomic_exchange_n(&wink_vk_async_submits, 0, __ATOMIC_RELAXED) / (double)presents,
            __atomic_exchange_n(&wink_vk_async_presents, 0, __ATOMIC_RELAXED) / (double)presents);
    fprintf(stderr, "wink: Vulkan slept %.2f ms a frame in %.2f waits a frame for the GPU to finish a submit, over %u "
-           "presents\n", __atomic_exchange_n(&wvk_worker_wait_ns, 0, __ATOMIC_RELAXED) / 1e6 / presents,
-           __atomic_exchange_n(&wvk_worker_waits, 0, __ATOMIC_RELAXED) / (double)presents, presents);
+           "presents; %.2f submits a frame finished ahead of WebGPU reporting them done (WINK_VK_GPU_LAG)\n",
+           __atomic_exchange_n(&wvk_worker_wait_ns, 0, __ATOMIC_RELAXED) / 1e6 / presents,
+           __atomic_exchange_n(&wvk_worker_waits, 0, __ATOMIC_RELAXED) / (double)presents, presents,
+           __atomic_exchange_n(&wvk_early_retires, 0, __ATOMIC_RELAXED) / (double)presents);
    presents = 0;
 }
 #endif

@@ -260,6 +260,14 @@ struct glthread_state
    unsigned name_pool_count;
    GLuint fresh_names[16];
    unsigned fresh_count;
+   /* WINK_ASYNC_MAP (glthread.c): the buffer whose storage was queued last
+    * with a block its driver is to adopt as the buffer's CPU copy, valid
+    * while cmd_seq is still premap_seq (nothing queued since). */
+   GLuint premap_name;
+   uint32_t premap_seq;
+   GLsizeiptr premap_size;
+   GLbitfield premap_flags;
+   uint8_t *premap_mem;
 #endif
 
    /** Display lists. */
@@ -414,11 +422,15 @@ bool _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
                                           GLbitfield flags, GLuint64 timeout,
                                           GLenum *ret);
 extern uint64_t _mesa_glthread_remote_fences[3];
-/* WINK_LOCAL_GETERROR / WINK_ASYNC_BUFFERS (glthread.c), on the application
- * thread, called first by the generated marshal functions in remote mode:
- * true when the call was answered or queued here. Counts: [0] GetError
- * answered here, [1] GetError asked of the driver thread, [2] CreateBuffers
- * queued, [3] BufferStorage queued, [4] of those known to raise no error. */
+/* WINK_LOCAL_GETERROR / WINK_ASYNC_BUFFERS / WINK_ASYNC_MAP (glthread.c), on
+ * the application thread, called first by the generated marshal functions in
+ * remote mode: true when the call was answered or queued here. Counts: [0]
+ * GetError answered here, [1] GetError asked of the driver thread, [2]
+ * CreateBuffers queued, [3] BufferStorage queued, [4] of those known to raise
+ * no error, [5] MapNamedBufferRange answered here, [6] of those whose block
+ * the driver did not adopt or whose map returned another pointer (must stay
+ * 0), [7] GetError answered without waiting (WINK_GETERROR_NOWAIT), [8]
+ * errors the driver thread found behind such an answer. */
 bool _mesa_glthread_remote_GetError(struct gl_context *ctx, GLenum *ret);
 bool _mesa_glthread_remote_CreateBuffers(struct gl_context *ctx, GLsizei n,
                                          GLuint *buffers);
@@ -428,7 +440,21 @@ bool _mesa_glthread_remote_BufferStorage(struct gl_context *ctx,
                                          bool named);
 void _mesa_glthread_remote_forget_names(struct gl_context *ctx, GLsizei n,
                                         const GLuint *names);
-extern uint64_t _mesa_glthread_remote_answers[5];
+bool _mesa_glthread_remote_MapNamedBufferRange(struct gl_context *ctx,
+                                               GLuint buffer, GLintptr offset,
+                                               GLsizeiptr length,
+                                               GLbitfield access, void **ret);
+/* WINK_ASYNC_MAP: set by the embedder for a driver that can take, as a new
+ * buffer's CPU copy, a block the application thread allocated -- the copy a
+ * write map of the buffer then returns. Its size for a buffer of `size` bytes
+ * and its alignment; and the adoption, on the driver thread, false if the
+ * resource has a copy already or the block is too small. */
+extern size_t (*_mesa_glthread_remote_shadow_bytes)(size_t size);
+extern unsigned _mesa_glthread_remote_shadow_align;
+struct pipe_resource;
+extern bool (*_mesa_glthread_remote_adopt_shadow)(struct pipe_resource *res,
+                                                  void *mem, size_t capacity);
+extern uint64_t _mesa_glthread_remote_answers[9];
 /* Counted by the copying draw paths: draws copied, and client arrays a copied
  * draw found no copy for and read live (must stay 0). */
 extern uint64_t _mesa_glthread_remote_copies;

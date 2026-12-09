@@ -47,6 +47,31 @@ try_retire(struct wvk_queue *queue)
    mtx_unlock(&queue->lock.mtx);
 }
 
+/* WINK_VK_GPU_LAG (default 2; 0 waits for WebGPU as before): how many
+ * submits ahead of the last one WebGPU reported done a submit may finish,
+ * when it wrote no host-visible memory. Such a submit has nothing left for
+ * the host to see once it went to WebGPU: what it read of host memory was
+ * copied, later writes are queued after it, and a resource destroyed after
+ * the wait outlives the work (WebGPU's rule). Waiting for its work to be
+ * reported done waits for main's event loop and the browser's GPU process --
+ * 6-7 ms a frame on Minecraft 26.3 (findings 2026-12-09) -- and pays only for
+ * the bound on how far the GPU falls behind, which the lag keeps. */
+static unsigned
+wvk_gpu_lag(void)
+{
+   static int lag = -1;
+   if (lag < 0) {
+      const char *v = getenv("WINK_VK_GPU_LAG");
+      lag = v && *v ? atoi(v) : 2;
+      if (lag < 0)
+         lag = 0;
+   }
+   return (unsigned)lag;
+}
+
+/* Submits retired ahead of WebGPU reporting their work done. */
+PUBLIC uint64_t wvk_early_retires;
+
 static void
 #ifdef WGPU_COMPATIBILITY_MODE_LIMITS_INIT
 on_work_done(WGPUQueueWorkDoneStatus status, WGPUStringView message, void *userdata1, void *userdata2)
@@ -55,10 +80,20 @@ on_work_done(WGPUQueueWorkDoneStatus status, void *userdata1, void *userdata2)
 #endif
 {
    struct wvk_queue *queue = userdata1;
-   struct wvk_pending_submit *p = userdata2;
    if (status != WGPUQueueWorkDoneStatus_Success)
       vk_device_set_lost(&wvk_queue_device(queue)->vk, "queue work failed");
-   p->done = true;
+   /* The serial's low 32 bits (a pointer on wasm32): a pending slot may
+    * have retired and been reused by now. Serials in flight are far closer
+    * together than 2^32, so the nearest serial with these bits is it. */
+   const uint32_t low = (uint32_t)(uintptr_t)userdata2;
+   const uint64_t submitted = p_atomic_read(&queue->submitted);
+   uint64_t serial = (submitted & ~(uint64_t)UINT32_MAX) | low;
+   if (serial > submitted)
+      serial -= (uint64_t)1 << 32;
+   /* No lock: a waiter on this thread may hold it while WebGPU runs this
+    * (wvk_queue_wait_progress). Callbacks come in order, on one thread. */
+   if (serial > __atomic_load_n(&queue->gpu_done, __ATOMIC_RELAXED))
+      __atomic_store_n(&queue->gpu_done, serial, __ATOMIC_RELEASE);
    wvk_platform_signal();
    try_retire(queue);
 }
@@ -78,15 +113,20 @@ on_mapped(WGPUMapAsyncStatus status, WGPUStringView message, void *userdata1, vo
 }
 
 /* The oldest submit is done if its work is, and every readback mapped:
- * then its memory goes back to the host copies, in order. */
+ * then its memory goes back to the host copies, in order. One with no
+ * readback is done WINK_VK_GPU_LAG submits early. */
 static bool
 retire_oldest(struct wvk_queue *queue)
 {
    if (!queue->pending_count)
       return false;
    struct wvk_pending_submit *p = pending_at(queue, 0);
-   if (!p->done)
-      return false;
+   const uint64_t gpu_done = __atomic_load_n(&queue->gpu_done, __ATOMIC_ACQUIRE);
+   if (p->serial > gpu_done) {
+      if (p->readback_count || p->serial > gpu_done + wvk_gpu_lag())
+         return false;
+      ++wvk_early_retires;
+   }
    for (uint32_t i = 0; i < p->readback_count; ++i) {
       if (!p->readbacks[i].mapped)
          return false;
@@ -136,7 +176,7 @@ wvk_queue_wait_progress(struct wvk_queue *queue, uint64_t abs_timeout_ns)
    struct wvk_pending_submit *p = pending_at(queue, 0);
    WGPUFutureWaitInfo waits[64];
    uint32_t count = 0;
-   if (!p->done)
+   if (p->serial > __atomic_load_n(&queue->gpu_done, __ATOMIC_ACQUIRE))
       waits[count++] = (WGPUFutureWaitInfo){ .future = p->work_done };
    for (uint32_t i = 0; i < p->readback_count && count < ARRAY_SIZE(waits); ++i) {
       if (!p->readbacks[i].mapped)
@@ -214,7 +254,7 @@ wvk_queue_commit(struct wvk_queue *queue, uint64_t serial,
    cb.mode = wvk_platform_callback_mode();
    cb.callback = on_work_done;
    cb.userdata1 = queue;
-   cb.userdata2 = p;
+   cb.userdata2 = (void *)(uintptr_t)(uint32_t)serial;
    p->work_done = wgpuQueueOnSubmittedWorkDone(queue->wgpu, cb);
 
    for (uint32_t i = 0; i < readback_count; ++i) {
@@ -226,6 +266,9 @@ wvk_queue_commit(struct wvk_queue *queue, uint64_t serial,
       readbacks[i].future = wgpuBufferMapAsync(readbacks[i].staging, WGPUMapMode_Read, 0,
                                                readbacks[i].size, map);
    }
+   /* Within WINK_VK_GPU_LAG of WebGPU and with no readback: done now. */
+   while (retire_oldest(queue))
+      ;
    simple_mtx_unlock(&queue->lock);
 }
 

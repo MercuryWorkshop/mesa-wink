@@ -99,6 +99,237 @@ static struct gex_wgpu_made {
 #define wgpuQueueSubmit(...) GEX_WGPU_MADE(submits, wgpuQueueSubmit(__VA_ARGS__))
 #define wgpuDeviceCreateCommandEncoder(...) GEX_WGPU_MADE(encoders, wgpuDeviceCreateCommandEncoder(__VA_ARGS__))
 #define wgpuCommandEncoderBeginRenderPass(...) GEX_WGPU_MADE(render_passes, wgpuCommandEncoderBeginRenderPass(__VA_ARGS__))
+/* Every other WebGPU call the driver makes, counted for the census wink prints
+ * every 240 frames (gex_wgpu_call_census). Each call crosses into JS and most
+ * into the browser, whose share of the main thread follows their number. An
+ * increment each, so always on. */
+#define GEX_WGPU_CALL_LIST(X) \
+   X(RenderPassEncoderSetBindGroup) \
+   X(RenderPassEncoderDraw) \
+   X(RenderPassEncoderDrawIndexed) \
+   X(RenderPassEncoderDrawIndirect) \
+   X(RenderPassEncoderDrawIndexedIndirect) \
+   X(RenderPassEncoderSetPipeline) \
+   X(RenderPassEncoderSetVertexBuffer) \
+   X(RenderPassEncoderSetIndexBuffer) \
+   X(RenderPassEncoderSetViewport) \
+   X(RenderPassEncoderSetScissorRect) \
+   X(RenderPassEncoderSetBlendConstant) \
+   X(RenderPassEncoderSetStencilReference) \
+   X(RenderPassEncoderBeginOcclusionQuery) \
+   X(RenderPassEncoderEndOcclusionQuery) \
+   X(RenderPassEncoderEnd) \
+   X(RenderPassEncoderRelease) \
+   X(CommandEncoderCopyTextureToTexture) \
+   X(CommandEncoderCopyBufferToBuffer) \
+   X(CommandEncoderCopyBufferToTexture) \
+   X(CommandEncoderCopyTextureToBuffer) \
+   X(CommandEncoderClearBuffer) \
+   X(CommandEncoderBeginComputePass) \
+   X(CommandEncoderResolveQuerySet) \
+   X(CommandEncoderFinish) \
+   X(CommandEncoderRelease) \
+   X(ComputePassEncoderSetBindGroup) \
+   X(ComputePassEncoderSetPipeline) \
+   X(ComputePassEncoderDispatchWorkgroups) \
+   X(ComputePassEncoderEnd) \
+   X(ComputePassEncoderRelease) \
+   X(CommandBufferRelease) \
+   X(TextureViewRelease) \
+   X(BindGroupRelease) \
+   X(BufferRelease) \
+   X(BufferDestroy) \
+   X(BufferUnmap) \
+   X(BufferReadMappedRange) \
+   X(TextureRelease) \
+   X(TextureDestroy) \
+   X(TextureGetWidth) \
+   X(TextureGetHeight) \
+   X(TextureGetDepthOrArrayLayers) \
+   X(TextureGetDimension) \
+   X(TextureGetFormat) \
+   X(TextureGetUsage) \
+   X(SamplerRelease) \
+   X(DeviceHasFeature) \
+   X(RenderPipelineAddRef) \
+   X(RenderPipelineRelease) \
+   X(BindGroupAddRef) \
+   X(BufferAddRef) \
+   X(TextureViewAddRef) \
+   X(SamplerAddRef)
+enum gex_wgpu_call_kind {
+#define GEX_WGPU_CALL_ENUM(name) GEX_WGPU_CALL_##name,
+   GEX_WGPU_CALL_LIST(GEX_WGPU_CALL_ENUM)
+#undef GEX_WGPU_CALL_ENUM
+   GEX_WGPU_CALL_COUNT
+};
+static uint64_t gex_wgpu_calls[GEX_WGPU_CALL_COUNT];
+#define GEX_WGPU_CALL(name, call) (++gex_wgpu_calls[GEX_WGPU_CALL_##name], (call))
+#define wgpuRenderPassEncoderSetBindGroup(...) GEX_WGPU_CALL(RenderPassEncoderSetBindGroup, wgpuRenderPassEncoderSetBindGroup(__VA_ARGS__))
+#define wgpuRenderPassEncoderDraw(...) GEX_WGPU_CALL(RenderPassEncoderDraw, wgpuRenderPassEncoderDraw(__VA_ARGS__))
+#define wgpuRenderPassEncoderDrawIndexed(...) GEX_WGPU_CALL(RenderPassEncoderDrawIndexed, wgpuRenderPassEncoderDrawIndexed(__VA_ARGS__))
+#define wgpuRenderPassEncoderDrawIndirect(...) GEX_WGPU_CALL(RenderPassEncoderDrawIndirect, wgpuRenderPassEncoderDrawIndirect(__VA_ARGS__))
+#define wgpuRenderPassEncoderDrawIndexedIndirect(...) GEX_WGPU_CALL(RenderPassEncoderDrawIndexedIndirect, wgpuRenderPassEncoderDrawIndexedIndirect(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetPipeline(...) GEX_WGPU_CALL(RenderPassEncoderSetPipeline, wgpuRenderPassEncoderSetPipeline(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetVertexBuffer(...) GEX_WGPU_CALL(RenderPassEncoderSetVertexBuffer, wgpuRenderPassEncoderSetVertexBuffer(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetIndexBuffer(...) GEX_WGPU_CALL(RenderPassEncoderSetIndexBuffer, wgpuRenderPassEncoderSetIndexBuffer(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetViewport(...) GEX_WGPU_CALL(RenderPassEncoderSetViewport, wgpuRenderPassEncoderSetViewport(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetScissorRect(...) GEX_WGPU_CALL(RenderPassEncoderSetScissorRect, wgpuRenderPassEncoderSetScissorRect(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetBlendConstant(...) GEX_WGPU_CALL(RenderPassEncoderSetBlendConstant, wgpuRenderPassEncoderSetBlendConstant(__VA_ARGS__))
+#define wgpuRenderPassEncoderSetStencilReference(...) GEX_WGPU_CALL(RenderPassEncoderSetStencilReference, wgpuRenderPassEncoderSetStencilReference(__VA_ARGS__))
+#define wgpuRenderPassEncoderBeginOcclusionQuery(...) GEX_WGPU_CALL(RenderPassEncoderBeginOcclusionQuery, wgpuRenderPassEncoderBeginOcclusionQuery(__VA_ARGS__))
+#define wgpuRenderPassEncoderEndOcclusionQuery(...) GEX_WGPU_CALL(RenderPassEncoderEndOcclusionQuery, wgpuRenderPassEncoderEndOcclusionQuery(__VA_ARGS__))
+#define wgpuRenderPassEncoderEnd(...) GEX_WGPU_CALL(RenderPassEncoderEnd, wgpuRenderPassEncoderEnd(__VA_ARGS__))
+#define wgpuRenderPassEncoderRelease(...) GEX_WGPU_CALL(RenderPassEncoderRelease, wgpuRenderPassEncoderRelease(__VA_ARGS__))
+#define wgpuCommandEncoderCopyTextureToTexture(...) GEX_WGPU_CALL(CommandEncoderCopyTextureToTexture, wgpuCommandEncoderCopyTextureToTexture(__VA_ARGS__))
+#define wgpuCommandEncoderCopyBufferToBuffer(...) GEX_WGPU_CALL(CommandEncoderCopyBufferToBuffer, wgpuCommandEncoderCopyBufferToBuffer(__VA_ARGS__))
+#define wgpuCommandEncoderCopyBufferToTexture(...) GEX_WGPU_CALL(CommandEncoderCopyBufferToTexture, wgpuCommandEncoderCopyBufferToTexture(__VA_ARGS__))
+#define wgpuCommandEncoderCopyTextureToBuffer(...) GEX_WGPU_CALL(CommandEncoderCopyTextureToBuffer, wgpuCommandEncoderCopyTextureToBuffer(__VA_ARGS__))
+#define wgpuCommandEncoderClearBuffer(...) GEX_WGPU_CALL(CommandEncoderClearBuffer, wgpuCommandEncoderClearBuffer(__VA_ARGS__))
+#define wgpuCommandEncoderBeginComputePass(...) GEX_WGPU_CALL(CommandEncoderBeginComputePass, wgpuCommandEncoderBeginComputePass(__VA_ARGS__))
+#define wgpuCommandEncoderResolveQuerySet(...) GEX_WGPU_CALL(CommandEncoderResolveQuerySet, wgpuCommandEncoderResolveQuerySet(__VA_ARGS__))
+#define wgpuCommandEncoderFinish(...) GEX_WGPU_CALL(CommandEncoderFinish, wgpuCommandEncoderFinish(__VA_ARGS__))
+#define wgpuCommandEncoderRelease(...) GEX_WGPU_CALL(CommandEncoderRelease, wgpuCommandEncoderRelease(__VA_ARGS__))
+#define wgpuComputePassEncoderSetBindGroup(...) GEX_WGPU_CALL(ComputePassEncoderSetBindGroup, wgpuComputePassEncoderSetBindGroup(__VA_ARGS__))
+#define wgpuComputePassEncoderSetPipeline(...) GEX_WGPU_CALL(ComputePassEncoderSetPipeline, wgpuComputePassEncoderSetPipeline(__VA_ARGS__))
+#define wgpuComputePassEncoderDispatchWorkgroups(...) GEX_WGPU_CALL(ComputePassEncoderDispatchWorkgroups, wgpuComputePassEncoderDispatchWorkgroups(__VA_ARGS__))
+#define wgpuComputePassEncoderEnd(...) GEX_WGPU_CALL(ComputePassEncoderEnd, wgpuComputePassEncoderEnd(__VA_ARGS__))
+#define wgpuComputePassEncoderRelease(...) GEX_WGPU_CALL(ComputePassEncoderRelease, wgpuComputePassEncoderRelease(__VA_ARGS__))
+#define wgpuCommandBufferRelease(...) GEX_WGPU_CALL(CommandBufferRelease, wgpuCommandBufferRelease(__VA_ARGS__))
+#define wgpuTextureViewRelease(...) GEX_WGPU_CALL(TextureViewRelease, wgpuTextureViewRelease(__VA_ARGS__))
+#define wgpuBindGroupRelease(...) GEX_WGPU_CALL(BindGroupRelease, wgpuBindGroupRelease(__VA_ARGS__))
+#define wgpuBufferRelease(...) GEX_WGPU_CALL(BufferRelease, wgpuBufferRelease(__VA_ARGS__))
+#define wgpuBufferDestroy(...) GEX_WGPU_CALL(BufferDestroy, wgpuBufferDestroy(__VA_ARGS__))
+#define wgpuBufferUnmap(...) GEX_WGPU_CALL(BufferUnmap, wgpuBufferUnmap(__VA_ARGS__))
+#define wgpuBufferReadMappedRange(...) GEX_WGPU_CALL(BufferReadMappedRange, wgpuBufferReadMappedRange(__VA_ARGS__))
+#define wgpuTextureRelease(...) GEX_WGPU_CALL(TextureRelease, wgpuTextureRelease(__VA_ARGS__))
+#define wgpuTextureDestroy(...) GEX_WGPU_CALL(TextureDestroy, wgpuTextureDestroy(__VA_ARGS__))
+#define wgpuTextureGetWidth(...) GEX_WGPU_CALL(TextureGetWidth, wgpuTextureGetWidth(__VA_ARGS__))
+#define wgpuTextureGetHeight(...) GEX_WGPU_CALL(TextureGetHeight, wgpuTextureGetHeight(__VA_ARGS__))
+#define wgpuTextureGetDepthOrArrayLayers(...) GEX_WGPU_CALL(TextureGetDepthOrArrayLayers, wgpuTextureGetDepthOrArrayLayers(__VA_ARGS__))
+#define wgpuTextureGetDimension(...) GEX_WGPU_CALL(TextureGetDimension, wgpuTextureGetDimension(__VA_ARGS__))
+#define wgpuTextureGetFormat(...) GEX_WGPU_CALL(TextureGetFormat, wgpuTextureGetFormat(__VA_ARGS__))
+#define wgpuTextureGetUsage(...) GEX_WGPU_CALL(TextureGetUsage, wgpuTextureGetUsage(__VA_ARGS__))
+#define wgpuSamplerRelease(...) GEX_WGPU_CALL(SamplerRelease, wgpuSamplerRelease(__VA_ARGS__))
+#define wgpuDeviceHasFeature(...) GEX_WGPU_CALL(DeviceHasFeature, wgpuDeviceHasFeature(__VA_ARGS__))
+#define wgpuRenderPipelineAddRef(...) GEX_WGPU_CALL(RenderPipelineAddRef, wgpuRenderPipelineAddRef(__VA_ARGS__))
+#define wgpuRenderPipelineRelease(...) GEX_WGPU_CALL(RenderPipelineRelease, wgpuRenderPipelineRelease(__VA_ARGS__))
+#define wgpuBindGroupAddRef(...) GEX_WGPU_CALL(BindGroupAddRef, wgpuBindGroupAddRef(__VA_ARGS__))
+#define wgpuBufferAddRef(...) GEX_WGPU_CALL(BufferAddRef, wgpuBufferAddRef(__VA_ARGS__))
+#define wgpuTextureViewAddRef(...) GEX_WGPU_CALL(TextureViewAddRef, wgpuTextureViewAddRef(__VA_ARGS__))
+#define wgpuSamplerAddRef(...) GEX_WGPU_CALL(SamplerAddRef, wgpuSamplerAddRef(__VA_ARGS__))
+/* Flipped blits drawn (gex_wgpu_flip_blit), and flipped copies made one
+ * copyTextureToTexture per row (gex_wgpu_copy_texture_region). */
+uint64_t gex_wgpu_flip_draws;
+/* Defined with the repeats (GEX_WGPU_REPEAT), below. */
+extern uint64_t gex_wgpu_repeat_cmds;
+extern uint64_t gex_wgpu_indexed_indirect_cmds;
+static uint64_t gex_wgpu_flips_rows;
+/* Why gex_wgpu_flip_blit left a flipping blit to the other paths. */
+enum { GEX_FLIP_SAME, GEX_FLIP_SHAPE, GEX_FLIP_STATE, GEX_FLIP_FORMAT,
+       GEX_FLIP_TARGET, GEX_FLIP_TEXTURE, GEX_FLIP_REASONS };
+static uint64_t gex_wgpu_flip_declined[GEX_FLIP_REASONS];
+
+/* The WebGPU calls a frame since the last census, over `frames` frames: every
+ * kind made at least once in 20 frames, most first, then what the made
+ * counters hold. wink's GL census calls it; one caller, so the snapshot needs
+ * no lock, and the counters are read while main writes them, which is good
+ * enough for a census. */
+PUBLIC void
+gex_wgpu_call_census(unsigned frames)
+{
+   static const char *const names[] = {
+#define GEX_WGPU_CALL_NAME(name) #name,
+      GEX_WGPU_CALL_LIST(GEX_WGPU_CALL_NAME)
+#undef GEX_WGPU_CALL_NAME
+   };
+   static uint64_t was[GEX_WGPU_CALL_COUNT];
+   static struct gex_wgpu_made was_made;
+   static uint64_t was_flips[2];
+   if (!frames)
+      return;
+   uint64_t now[GEX_WGPU_CALL_COUNT], total = 0;
+   unsigned order[GEX_WGPU_CALL_COUNT], n = 0;
+   for (unsigned k = 0; k < GEX_WGPU_CALL_COUNT; ++k) {
+      now[k] = gex_wgpu_calls[k] - was[k];
+      was[k] += now[k];
+      total += now[k];
+      if (now[k] * 20 >= frames)
+         order[n++] = k;
+   }
+   for (unsigned i = 1; i < n; ++i)
+      for (unsigned j = i; j > 0 && now[order[j]] > now[order[j - 1]]; --j) {
+         const unsigned t = order[j];
+         order[j] = order[j - 1];
+         order[j - 1] = t;
+      }
+   const struct gex_wgpu_made made = gex_wgpu_made;
+#define GEX_MADE(field) (double)(made.field - was_made.field)
+   total += made.render_pipelines - was_made.render_pipelines;
+   total += made.compute_pipelines - was_made.compute_pipelines;
+   total += made.shader_modules - was_made.shader_modules;
+   total += made.bind_groups - was_made.bind_groups;
+   total += made.bind_group_layouts - was_made.bind_group_layouts;
+   total += made.pipeline_layouts - was_made.pipeline_layouts;
+   total += made.samplers - was_made.samplers;
+   total += made.buffers - was_made.buffers;
+   total += made.textures - was_made.textures;
+   total += made.views - was_made.views;
+   total += made.write_buffers - was_made.write_buffers;
+   total += made.write_textures - was_made.write_textures;
+   total += made.submits - was_made.submits;
+   total += made.encoders - was_made.encoders;
+   total += made.render_passes - was_made.render_passes;
+   char line[2048];
+   int at = snprintf(line, sizeof(line),
+                     "gex-wgpu: WebGPU calls %.1f a frame over %u frames: "
+                     "writeBuffer %.1f (%.1f KiB), views %.1f, bind groups %.1f, "
+                     "render passes %.1f, encoders %.1f, submits %.1f, "
+                     "writeTexture %.1f, buffers %.1f, textures %.1f, "
+                     "pipelines %.1f",
+                     (double)total / frames, frames,
+                     GEX_MADE(write_buffers) / frames,
+                     GEX_MADE(write_buffer_bytes) / 1024 / frames,
+                     GEX_MADE(views) / frames, GEX_MADE(bind_groups) / frames,
+                     GEX_MADE(render_passes) / frames,
+                     GEX_MADE(encoders) / frames, GEX_MADE(submits) / frames,
+                     GEX_MADE(write_textures) / frames,
+                     GEX_MADE(buffers) / frames, GEX_MADE(textures) / frames,
+                     (GEX_MADE(render_pipelines) + GEX_MADE(compute_pipelines)) /
+                        frames);
+#undef GEX_MADE
+   was_made = made;
+   for (unsigned i = 0; i < n && at > 0 && at < (int)sizeof(line); ++i)
+      at += snprintf(line + at, sizeof(line) - at, ", %s %.1f",
+                     names[order[i]], (double)now[order[i]] / frames);
+   static uint64_t was_declined[GEX_FLIP_REASONS];
+   uint64_t declined[GEX_FLIP_REASONS];
+   for (unsigned r = 0; r < GEX_FLIP_REASONS; ++r) {
+      declined[r] = gex_wgpu_flip_declined[r] - was_declined[r];
+      was_declined[r] += declined[r];
+   }
+   static uint64_t was_repeats, was_indirect;
+   fprintf(stderr, "%s; %.1f multi-draw commands a frame "
+           "drawn as repeats, of %.1f indexed indirect commands read "
+           "(GEX_WGPU_REPEAT); flipped blits %.2f drawn and %.2f "
+           "copied by rows a "
+           "frame, drawing declined for same/shape/state/format/target/texture "
+           "%.2f/%.2f/%.2f/%.2f/%.2f/%.2f (GEX_WGPU_NO_FLIP_DRAW)\n", line,
+           (double)(gex_wgpu_repeat_cmds - was_repeats) / frames,
+           (double)(gex_wgpu_indexed_indirect_cmds - was_indirect) / frames,
+           (double)(gex_wgpu_flip_draws - was_flips[0]) / frames,
+           (double)(gex_wgpu_flips_rows - was_flips[1]) / frames,
+           (double)declined[GEX_FLIP_SAME] / frames,
+           (double)declined[GEX_FLIP_SHAPE] / frames,
+           (double)declined[GEX_FLIP_STATE] / frames,
+           (double)declined[GEX_FLIP_FORMAT] / frames,
+           (double)declined[GEX_FLIP_TARGET] / frames,
+           (double)declined[GEX_FLIP_TEXTURE] / frames);
+   was_flips[0] = gex_wgpu_flip_draws;
+   was_flips[1] = gex_wgpu_flips_rows;
+   was_repeats = gex_wgpu_repeat_cmds;
+   was_indirect = gex_wgpu_indexed_indirect_cmds;
+}
 
 /* Queue writes coalesced (GEX_WGPU_COALESCE=1, one-thread screens only): a
  * write lands on the queue ahead of every submit after it, so writes to one
@@ -6835,6 +7066,41 @@ gex_wgpu_shadow_ensure(struct gex_wgpu_resource *gex)
       ++gex_wgpu_buffers_live;
    }
    return gex->shadow;
+}
+
+/* glthread's WINK_ASYNC_MAP (gex_wgpu_public.h): the shadow
+ * gex_wgpu_shadow_ensure would make, made by the application thread so that a
+ * map can return it before this thread has run the buffer's creation. The
+ * size is resource_create's allocation_size rule. Taken only by a buffer that
+ * has no shadow and no contents, which a just-made data-less buffer is; its
+ * WebGPU buffer is zeros, as the calloc'd block is. */
+PUBLIC size_t
+gex_wgpu_buffer_shadow_bytes(size_t size)
+{
+   return ALIGN_POT(size, 16);
+}
+
+PUBLIC unsigned
+gex_wgpu_buffer_shadow_align(void)
+{
+   return GEX_WGPU_MAP_ALIGNMENT;
+}
+
+PUBLIC bool
+gex_wgpu_buffer_adopt_shadow(struct pipe_resource *resource, void *mem,
+                             size_t capacity)
+{
+   struct gex_wgpu_resource *gex = (struct gex_wgpu_resource *)resource;
+   if (!mem || resource->target != PIPE_BUFFER || !gex->buffer ||
+       gex->shadow || gex->bytes_written || gex->gpu_written ||
+       capacity < gex->allocation_size ||
+       ((uintptr_t)mem & (GEX_WGPU_MAP_ALIGNMENT - 1)))
+      return false;
+   gex->shadow = mem;
+   gex_wgpu_shadow_live += gex->allocation_size;
+   gex_wgpu_shadow_unread += gex->allocation_size;
+   ++gex_wgpu_buffers_live;
+   return true;
 }
 
 static void gex_wgpu_map_callback(WGPUMapAsyncStatus status,
@@ -29615,6 +29881,7 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
        *
        * A negative height means the box runs upward from box->y, so the rows
        * are box->y-1 down to box->y+height. */
+      ++gex_wgpu_flips_rows;
       WGPUExtent3D row = {(uint32_t)box->width, 1, 1};
       for (uint32_t i = 0; i < height; ++i) {
          from.origin = (WGPUOrigin3D){(uint32_t)box->x,
@@ -30486,11 +30753,10 @@ gex_wgpu_blit_by_transfer(struct pipe_context *pipe,
  * Taken only where a draw reproduces the copy bit for bit: one sample, a 2D
  * texture's single slice, the same unorm or float format on both sides (an
  * 8- or 16-bit unorm value, or a float, survives f32 exactly; snorm's -1.0 does
- * not, and sRGB would be decoded and re-encoded), different textures, no
- * render-target scratch. Everything else -- and GEX_WGPU_NO_FLIP_DRAW=1 -- keeps
+ * not, and sRGB would be decoded and re-encoded, so an sRGB texture is drawn
+ * through a view of its linear twin), different textures, no render-target
+ * scratch. Everything else -- and GEX_WGPU_NO_FLIP_DRAW=1 -- keeps
  * the per-row copies. */
-uint64_t gex_wgpu_flip_draws;
-
 static WGPURenderPipeline
 gex_wgpu_flip_pipeline(struct gex_wgpu_screen *screen, WGPUTextureFormat format)
 {
@@ -30577,9 +30843,13 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
-   if (ctx->failed || !src || !dst || src == dst ||
-       GEX_GETENV_ONCE("GEX_WGPU_NO_FLIP_DRAW"))
-      return false;
+   if (ctx->failed || !src || !dst ||
+       (info->src.box.height < 0) == (info->dst.box.height < 0))
+      return false;   /* not a flip: not counted */
+#define GEX_FLIP_DECLINE(why) \
+   do { ++gex_wgpu_flip_declined[GEX_FLIP_##why]; return false; } while (0)
+   if (src == dst || GEX_GETENV_ONCE("GEX_WGPU_NO_FLIP_DRAW"))
+      GEX_FLIP_DECLINE(SAME);
    /* the flipped shape st/mesa sends: the source box runs upward (blit.c) */
    if (info->src.box.height >= 0 || info->dst.box.height <= 0 ||
        info->src.box.width != info->dst.box.width || info->src.box.width <= 0 ||
@@ -30588,33 +30858,50 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
        info->src.box.z != 0 || info->dst.box.z != 0 ||
        info->src.box.x < 0 || info->dst.box.x < 0 || info->dst.box.y < 0 ||
        info->src.box.y + info->src.box.height < 0)
-      return false;
+      GEX_FLIP_DECLINE(SHAPE);
    if (info->scissor_enable || info->swizzle_enable || info->alpha_blend ||
        info->num_window_rectangles != 0 || info->mask != PIPE_MASK_RGBA)
-      return false;
+      GEX_FLIP_DECLINE(STATE);
    if (info->render_condition_enable && !gex_wgpu_render_cond_passes(ctx))
       return false;   /* the general path skips it */
+   /* Either resource may be the sRGB twin of the views' format:
+    * resource_create declares the twin in viewFormats, and a unorm view of an
+    * sRGB texture moves its bytes unconverted, as the copy would. Minecraft
+    * 26.3 presents an r8g8b8a8_unorm target into the r8g8b8a8_srgb default
+    * framebuffer viewed as r8g8b8a8_unorm: one copy per row, 761 calls a
+    * frame, until this admitted it. */
    const enum pipe_format format = info->dst.format;
-   if (info->src.format != format || src->format != format ||
-       dst->format != format || util_format_is_srgb(format) ||
+   if (info->src.format != format || util_format_linear(src->format) != format ||
+       util_format_linear(dst->format) != format || util_format_is_srgb(format) ||
        !(util_format_is_unorm(format) || util_format_is_float(format)) ||
        util_format_is_depth_or_stencil(format) ||
-       util_format_is_pure_integer(format) || util_format_is_compressed(format))
-      return false;
+       util_format_is_pure_integer(format) || util_format_is_compressed(format)) {
+      GEX_SAY_ONCE_PER((uint32_t)info->src.format * 131u +
+                       (uint32_t)info->dst.format * 17u +
+                       (uint32_t)src->format * 7u + (uint32_t)dst->format)
+         fprintf(stderr, "gex-wgpu: flipping blit copied by rows for its "
+                 "formats (%s as %s -> %s as %s)\n",
+                 util_format_short_name(src->format),
+                 util_format_short_name(info->src.format),
+                 util_format_short_name(dst->format),
+                 util_format_short_name(info->dst.format));
+      GEX_FLIP_DECLINE(FORMAT);
+   }
    if ((src->target != PIPE_TEXTURE_2D && src->target != PIPE_TEXTURE_RECT) ||
        (dst->target != PIPE_TEXTURE_2D && dst->target != PIPE_TEXTURE_RECT) ||
        MAX2(src->nr_samples, 1) != 1 || MAX2(dst->nr_samples, 1) != 1)
-      return false;
+      GEX_FLIP_DECLINE(TARGET);
    struct gex_wgpu_resource *gsrc = gex_resource(src), *gdst = gex_resource(dst);
    if (!gsrc->texture || !gdst->texture || gsrc->texture == gdst->texture ||
        gsrc->rt_scratch || gdst->rt_scratch || gsrc->ms_tile_layers ||
        gdst->ms_tile_layers ||
        !(gsrc->texture_usage & WGPUTextureUsage_TextureBinding) ||
        !(gdst->texture_usage & WGPUTextureUsage_RenderAttachment))
-      return false;
+      GEX_FLIP_DECLINE(TEXTURE);
    const WGPUTextureFormat wgpu_format = gex_wgpu_texture_format(format);
    if (wgpu_format == WGPUTextureFormat_Undefined)
-      return false;
+      GEX_FLIP_DECLINE(FORMAT);
+#undef GEX_FLIP_DECLINE
    WGPURenderPipeline pipeline = gex_wgpu_flip_pipeline(screen, wgpu_format);
    if (!pipeline)
       return false;
@@ -47190,6 +47477,8 @@ gex_wgpu_repeat_enabled(void)
 
 /* Commands recorded by a repeat rather than drawn through the whole path. */
 uint64_t gex_wgpu_repeat_cmds;
+/* Indexed indirect commands read by gex_wgpu_draw_indexed_indirect. */
+uint64_t gex_wgpu_indexed_indirect_cmds;
 
 static void
 gex_wgpu_repeat_arm(struct gex_wgpu_context *ctx,
@@ -47264,8 +47553,11 @@ gex_wgpu_repeat_emit(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
     * own base is passed to drawIndexed relative to that, instead of
     * rebinding every instance-stepped buffer at a new offset first: one call
     * a command rather than two, and Sodium issues a command per chunk
-    * section. A shader that reads it keeps the rebinding, which is what
-    * keeps instance_index counting from zero as gl_InstanceID does. */
+    * section. A base below the bound one rebinds at instance 0, after which
+    * every base fits: Minecraft 26.3 draws its translucent sections in
+    * reverse, so their bases descend. A shader that reads gl_InstanceID
+    * keeps the rebinding per command, which is what keeps instance_index
+    * counting from zero as gl_InstanceID does. */
    uint32_t bound_instance = ctx->repeat.cmds[0].start_instance;
    const bool by_first_instance =
       ctx->vs && ctx->vs->original_nir &&
@@ -47281,14 +47573,14 @@ gex_wgpu_repeat_emit(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
                                           c->start_instance - bound_instance);
          continue;
       }
-      bound_instance = c->start_instance;
+      bound_instance = by_first_instance ? 0 : c->start_instance;
       for (unsigned slot = 0; slot < vb_slot_count; ++slot) {
          if (!vb_instanced[slot])
             continue;
          const unsigned which = vb_buffer[slot];
          struct pipe_resource *buffer = ctx->vertex_buffers[which];
          uint32_t offset = ctx->vertex_buffer_offsets[which] +
-                           c->start_instance * vb_stride[slot];
+                           bound_instance * vb_stride[slot];
          /* Past the end reads zeros, as an out-of-range fetch does, rather
           * than binding an offset WebGPU rejects with the whole pass. */
          offset = MIN2(offset, buffer->width0);
@@ -47303,7 +47595,9 @@ gex_wgpu_repeat_emit(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
       }
       ++gex_wgpu_draws_issued;
       wgpuRenderPassEncoderDrawIndexed(pass, c->index_count, c->instance_count,
-                                       c->first_index, c->base_vertex, 0u);
+                                       c->first_index,
+                                       c->base_vertex,
+                                       c->start_instance - bound_instance);
    }
    gex_wgpu_repeat_cmds += ctx->repeat.count - 1;
    ctx->repeat.taken = true;
@@ -47407,6 +47701,77 @@ gex_wgpu_draw_quads_indirect(struct gex_wgpu_context *ctx,
    }
    ctx->provoking_rewritten = saved_rewritten;
    ctx->indirect_resolve_at = saved_resolve_at;
+   if (rc != stack_cmd)
+      free(rc);
+   if (which != stack_which)
+      free(which);
+   free(cmds);
+   return true;
+}
+
+/* glMultiDrawElementsIndirect (and glDrawElementsIndirect) without a count
+ * buffer: the commands are read here, as util_draw_indirect would, and the
+ * first that draws anything goes through the whole path with the rest as its
+ * repeats. util_draw_indirect issued each command through the whole path,
+ * which re-derived the pipeline and bind groups and rebound the
+ * instance-stepped buffers at every command's base instance: Minecraft 26.3's
+ * terrain is a command per chunk section, ~660 setVertexBuffer calls a frame
+ * for ~670 drawIndexed (263n, 2026-12-09). A count buffer goes to
+ * util_draw_indirect, whose read clamps the count to the draw's maximum
+ * (util_draw_indirect_read does not). */
+static bool
+gex_wgpu_draw_indexed_indirect(struct gex_wgpu_context *ctx,
+                               const struct pipe_draw_info *info,
+                               unsigned drawid_offset,
+                               const struct pipe_draw_indirect_info *indirect)
+{
+   unsigned n = ~0u;   /* set only when the read worked or found nothing */
+   struct u_indirect_params *cmds =
+      util_draw_indirect_read(&ctx->base, info, indirect, &n);
+   if (!cmds)
+      return n == 0;   /* no commands; a failed read goes to util_draw_indirect */
+   struct gex_wgpu_repeat_cmd stack_cmd[128];
+   unsigned stack_which[128];
+   struct gex_wgpu_repeat_cmd *rc =
+      n <= ARRAY_SIZE(stack_cmd) ? stack_cmd : malloc(sizeof(*rc) * n);
+   unsigned *which =
+      n <= ARRAY_SIZE(stack_which) ? stack_which : malloc(sizeof(*which) * n);
+   if (!rc || !which) {
+      if (rc != stack_cmd)
+         free(rc);
+      if (which != stack_which)
+         free(which);
+      free(cmds);
+      return false;
+   }
+   /* The commands that draw anything, in order, and which command each was:
+    * an empty one is dropped so that the first live one can carry the rest,
+    * and the index is its gl_DrawID. */
+   unsigned live = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (!cmds[i].draw.count || !cmds[i].info.instance_count)
+         continue;
+      rc[live].index_count = cmds[i].draw.count;
+      rc[live].instance_count = cmds[i].info.instance_count;
+      rc[live].first_index = cmds[i].draw.start;
+      rc[live].base_vertex = cmds[i].draw.index_bias;
+      rc[live].start_instance = cmds[i].info.start_instance;
+      which[live++] = i;
+   }
+   /* Each command owns its draw parameters, as one util_draw_indirect
+    * reissues does; see own_draw_params. */
+   const unsigned saved_resolve_at = ctx->indirect_resolve_at;
+   ctx->indirect_resolve_at = ctx->draw_depth;
+   for (unsigned k = 0; k < live && !ctx->failed;) {
+      struct pipe_draw_info ni = cmds[which[k]].info;
+      struct pipe_draw_start_count_bias d = cmds[which[k]].draw;
+      gex_wgpu_repeat_arm(ctx, rc + k, live - k, ni.index.resource);
+      ctx->base.draw_vbo(&ctx->base, &ni, drawid_offset + which[k], NULL, &d,
+                         1);
+      k += gex_wgpu_repeat_disarm(ctx) ? live - k : 1;
+   }
+   ctx->indirect_resolve_at = saved_resolve_at;
+   gex_wgpu_indexed_indirect_cmds += n;
    if (rc != stack_cmd)
       free(rc);
    if (which != stack_which)
@@ -48370,6 +48735,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                            1);
       GEX_DRAW_DROP();
    }
+   if (indirect && info && !ctx->failed && indirect->buffer &&
+       !indirect->indirect_draw_count && info->index_size &&
+       !info->has_user_indices && !ctx->gs && !ctx->tcs && !ctx->tes &&
+       gex_wgpu_repeat_enabled() &&
+       gex_wgpu_draw_indexed_indirect(ctx, info, drawid_offset, indirect))
+      GEX_DRAW_DROP();
    if (indirect && info && !ctx->failed) {
       /* The reissued commands land one level down and carry their own draw
        * parameters; see own_draw_params. Saved and restored so a nested

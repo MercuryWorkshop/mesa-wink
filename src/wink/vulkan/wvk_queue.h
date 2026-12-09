@@ -32,15 +32,16 @@ struct wvk_readback {
 struct wvk_pending_submit {
    uint64_t serial;
    WGPUFuture work_done;
-   bool done;
    struct wvk_readback *readbacks;
    uint32_t readback_count;
 };
 
 /* The one queue. Every submit gets the next serial, and `completed` is
  * raised in order: WebGPU runs its queue in order, so a finished serial
- * means everything before it finished too. A submit is finished once its
- * work is done and what it wrote to host-visible memory is back. */
+ * means everything before it finished too. A submit is finished once what it
+ * wrote to host-visible memory is back, and its work is done -- or, if it
+ * wrote none, once WebGPU has done the work of the submit WINK_VK_GPU_LAG
+ * before it (wvk_queue.c). */
 struct wvk_queue {
    struct vk_queue vk;
    WGPUQueue wgpu;
@@ -54,6 +55,9 @@ struct wvk_queue {
 
    uint64_t submitted;
    uint64_t completed;
+   /* The last serial whose work WebGPU reported done: stored (atomically,
+    * with no lock) by its callbacks on the thread that owns the driver. */
+   uint64_t gpu_done;
    /* Bumped (wvk_platform_notify) whenever a submit retires or a sync is
     * signaled or made pending: what a waiting worker sleeps on. */
    uint32_t progress;

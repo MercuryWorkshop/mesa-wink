@@ -129,6 +129,14 @@ class PrintCode(gl_XML.gl_print_base):
                 out('   return;')
             if func.name == 'NamedBufferStorageEXT':
                 out('_mesa_glthread_remote_forget_names(ctx, 1, &buffer);')
+            # WINK_ASYNC_MAP (glthread.c).
+            if func.name == 'MapNamedBufferRange':
+                out('{')
+                with indent():
+                    out('void *r;')
+                    out('if (_mesa_glthread_remote_MapNamedBufferRange(ctx, {0}, &r))'.format(args))
+                    out('   return r;')
+                out('}')
             if func.name == 'ClientWaitSync':
                 out('{')
                 with indent():

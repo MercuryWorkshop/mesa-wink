@@ -103,6 +103,11 @@ note(const char *fmt, ...)
    X(void, DrawArrays, (GLenum, GLint, GLsizei))                                 \
    X(void, DrawArraysInstanced, (GLenum, GLint, GLsizei, GLsizei))               \
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
+   X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
+   X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLint)) \
+   X(void, BindVertexBuffer, (GLuint, GLuint, GLintptr, GLsizei))                \
+   X(void, VertexAttribFormat, (GLuint, GLint, GLenum, GLboolean, GLuint))       \
+   X(void, VertexAttribBinding, (GLuint, GLuint))                                \
    X(void, Enable, (GLenum))                                                   \
    X(void, Disable, (GLenum))                                                  \
    X(void, GenTextures, (GLsizei, GLuint *))                                     \
@@ -143,6 +148,7 @@ note(const char *fmt, ...)
    X(void, VertexAttribDivisor, (GLuint, GLuint))                                \
    X(void, MultiDrawArrays, (GLenum, const GLint *, const GLsizei *, GLsizei))   \
    X(void, MultiDrawArraysIndirect, (GLenum, const void *, GLsizei, GLsizei))  \
+   X(void, MultiDrawElementsIndirect, (GLenum, GLenum, const void *, GLsizei, GLsizei)) \
    X(void, EnableClientState, (GLenum))                                          \
    X(void, DisableClientState, (GLenum))                                         \
    X(void, VertexPointer, (GLint, GLenum, GLsizei, const void *))                \
@@ -423,6 +429,254 @@ multidraw_quads(const char *label, wink_surface *surface)
    p_glDeleteBuffers(3, bufs);
    p_glUseProgram(0);
    p_glDeleteProgram(prog);
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
+}
+
+/* Minecraft 26.3's terrain: glMultiDrawElementsIndirect, a command per chunk
+ * section, the section's position an instance-stepped attribute fetched
+ * through its baseInstance. gex_wgpu draws the first command through the whole
+ * path and the rest as its repeats (GEX_WGPU_REPEAT), with a later base passed
+ * as firstInstance where the vertex shader does not read gl_InstanceID and the
+ * instance-stepped buffer rebound at instance 0 when a base goes down. Bases
+ * descending then ascending, an empty command among them; a wrong base shows
+ * as a wrong colour in some third, and an instance index that did not count
+ * from zero as white. */
+static void
+indexed_indirect(const char *label, wink_surface *surface)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: core context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   int api, major, minor;
+   wink_context_get_version(ctx, &api, &major, &minor);
+   wink_make_current(ctx, surface, surface);
+   char name[96];
+   if (major * 10 + minor < 43) {
+      note("%s: indexed indirect skipped (core %d.%d)", label, major, minor);
+      wink_make_current(NULL, NULL, NULL);
+      wink_context_destroy(ctx);
+      return;
+   }
+   static const char *vs_plain =
+      "#version 330 core\n"
+      "layout(location = 0) in vec2 pos;\n"
+      "layout(location = 1) in vec3 tint;\n"
+      "out vec3 v_tint;\n"
+      "void main() { v_tint = tint; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *vs_id =
+      "#version 330 core\n"
+      "layout(location = 0) in vec2 pos;\n"
+      "layout(location = 1) in vec3 tint;\n"
+      "out vec3 v_tint;\n"
+      "void main() {\n"
+      "   v_tint = gl_InstanceID == 0 ? tint : vec3(1.0);\n"
+      "   gl_Position = vec4(pos, 0.0, 1.0);\n"
+      "}\n";
+   static const char *fs =
+      "#version 330 core\n"
+      "in vec3 v_tint;\n"
+      "out vec4 color;\n"
+      "void main() { color = vec4(v_tint, 1.0); }\n";
+   snprintf(name, sizeof(name), "%s indexed indirect", label);
+   const GLuint progs[2] = { link_program(vs_plain, fs, name),
+                             link_program(vs_id, fs, name) };
+   /* Quad q covers third q, as four vertices from 4q. */
+   float pos[3 * 8];
+   for (int q = 0; q < 3; ++q) {
+      const float x0 = -1.0f + 2.0f * q / 3.0f, x1 = -1.0f + 2.0f * (q + 1) / 3.0f;
+      const float v[8] = { x0, -1.0f, x1, -1.0f, x1, 1.0f, x0, 1.0f };
+      memcpy(pos + q * 8, v, sizeof(v));
+   }
+   static const float tints[4 * 3] = { 1, 0, 0,  0, 1, 0,  0, 0, 1,  1, 1, 0 };
+   static const GLushort quad[6] = { 0, 1, 2, 0, 2, 3 };
+   /* count, instanceCount, firstIndex, baseVertex, baseInstance */
+   static const GLuint cmds[2][4 * 5] = {
+      { 6, 1, 0, 8, 2,     /* right: blue */
+        0, 1, 0, 0, 3,     /* empty */
+        6, 1, 0, 4, 1,     /* middle: green */
+        6, 1, 0, 0, 0 },   /* left: red */
+      { 6, 1, 0, 0, 0,     /* left: red */
+        6, 1, 0, 4, 1,     /* middle: green */
+        0, 1, 0, 0, 2,     /* empty */
+        6, 1, 0, 8, 3 },   /* right: yellow */
+   };
+   static const int want[2][3][3] = {
+      { {255, 0, 0}, {0, 255, 0}, {0, 0, 255} },
+      { {255, 0, 0}, {0, 255, 0}, {255, 255, 0} },
+   };
+   GLuint vao = 0, bufs[4] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(4, bufs);
+   p_glBindBuffer(GL_ARRAY_BUFFER, bufs[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(pos), pos, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glBindBuffer(GL_ARRAY_BUFFER, bufs[1]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(tints), tints, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(1);
+   p_glVertexAttribDivisor(1, 1);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[2]);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+   p_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, bufs[3]);
+   p_glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(cmds), cmds, GL_STATIC_DRAW);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 0, 1);
+   for (int p = 0; p < 2; ++p) {
+      for (int c = 0; c < 2; ++c) {
+         p_glUseProgram(progs[p]);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT,
+                                       (const void *)(uintptr_t)(sizeof(cmds[0]) * c),
+                                       4, 0);
+         snprintf(name, sizeof(name), "%s indexed indirect %s%s", label,
+                  c ? "ascending" : "descending", p ? " gl_InstanceID" : "");
+         check_thirds(name, want[c]);
+      }
+   }
+   GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR, "%s indexed indirect: GL error 0x%x", label, err);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(4, bufs);
+   p_glUseProgram(0);
+   p_glDeleteProgram(progs[0]);
+   p_glDeleteProgram(progs[1]);
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
+}
+
+/* Slices of one buffer, each bound with glBindVertexBuffer at its own offset
+ * before its draw (renderpearl, Minecraft 26.x, binds a draw's vertex slice
+ * so), indexed, not, and through a base vertex, with and without a vertex
+ * shader that reads gl_VertexID. The buffer starts with 8 bytes of padding, so
+ * no slice is at a whole number of vertices. A wrong fetch shows as a wrong
+ * colour in some third, and a gl_VertexID that did not count from the base
+ * vertex as white. */
+static void client_quad(float *v, int t, float r, float g, float b);
+
+static void
+vertex_offsets(const char *label, wink_surface *surface)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: core context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   int api, major, minor;
+   wink_context_get_version(ctx, &api, &major, &minor);
+   wink_make_current(ctx, surface, surface);
+   char name[96];
+   if (major * 10 + minor < 43) {
+      note("%s: vertex offsets skipped (core %d.%d)", label, major, minor);
+      wink_make_current(NULL, NULL, NULL);
+      wink_context_destroy(ctx);
+      return;
+   }
+   static const char *vs_plain =
+      "#version 330 core\n"
+      "layout(location = 0) in vec2 pos;\n"
+      "layout(location = 1) in vec3 tint;\n"
+      "out vec3 v_tint;\n"
+      "void main() { v_tint = tint; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   /* GL's gl_VertexID counts from the base vertex, which is 0 or 4 below. */
+   static const char *vs_id =
+      "#version 330 core\n"
+      "layout(location = 0) in vec2 pos;\n"
+      "layout(location = 1) in vec3 tint;\n"
+      "out vec3 v_tint;\n"
+      "void main() {\n"
+      "   v_tint = gl_VertexID < 4 ? tint : vec3(1.0);\n"
+      "   gl_Position = vec4(pos, 0.0, 1.0);\n"
+      "}\n";
+   static const char *fs =
+      "#version 330 core\n"
+      "in vec3 v_tint;\n"
+      "out vec4 color;\n"
+      "void main() { color = vec4(v_tint, 1.0); }\n";
+   snprintf(name, sizeof(name), "%s vertex offsets", label);
+   const GLuint progs[2] = { link_program(vs_plain, fs, name),
+                             link_program(vs_id, fs, name) };
+   /* 8 bytes of padding, 5 white vertices (enough for the base-vertex case
+    * to bind 4 vertices before slice 0), then a quad per slice: slice k
+    * covers third `third[k]` in colour k. */
+   enum { STRIDE = 5 * sizeof(float), PAD = 8, LEAD = 5 };
+   static const int third[3] = { 2, 0, 1 };
+   static const float colour[3][3] = { {1, 0, 0}, {0, 1, 0}, {0, 0, 1} };
+   uint8_t data[PAD + (LEAD + 12) * STRIDE];
+   memset(data, 0, sizeof(data));
+   float *v = (float *)(data + PAD);
+   for (int i = 0; i < LEAD * 5; ++i)
+      v[i] = 1.0f;
+   for (int k = 0; k < 3; ++k)
+      client_quad(v + (LEAD + 4 * k) * 5, third[k], colour[k][0],
+                  colour[k][1], colour[k][2]);
+   static const GLushort quad[6] = { 0, 1, 2, 0, 2, 3 };
+   GLuint vao = 0, bufs[2] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, bufs);
+   p_glBindBuffer(GL_ARRAY_BUFFER, bufs[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_STATIC_DRAW);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+   p_glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+   p_glVertexAttribFormat(1, 3, GL_FLOAT, GL_FALSE, 2 * sizeof(float));
+   p_glVertexAttribBinding(0, 0);
+   p_glVertexAttribBinding(1, 0);
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(1);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 0, 1);
+   /* third t's colour: the slice that covers it */
+   static const int want[3][3] = { {0, 255, 0}, {0, 0, 255}, {255, 0, 0} };
+   static const char *const how[3] = { "drawElements", "drawArrays",
+                                       "drawElementsBaseVertex" };
+   for (int p = 0; p < 2; ++p) {
+      for (int d = 0; d < 3; ++d) {
+         p_glUseProgram(progs[p]);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         for (int k = 0; k < 3; ++k) {
+            const GLintptr at = PAD + (GLintptr)(LEAD + 4 * k) * STRIDE;
+            if (d == 2) {
+               /* Four vertices earlier, and a base vertex of 4. */
+               p_glBindVertexBuffer(0, bufs[0], at - 4 * STRIDE, STRIDE);
+               p_glDrawElementsBaseVertex(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT,
+                                          NULL, 4);
+            } else {
+               p_glBindVertexBuffer(0, bufs[0], at, STRIDE);
+               if (d == 0)
+                  p_glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+               else
+                  p_glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+            }
+         }
+         /* gl_VertexID is 4..7 with a base vertex of 4: white by design. */
+         if (p == 1 && d == 2)
+            continue;
+         snprintf(name, sizeof(name), "%s vertex offsets %s%s", label, how[d],
+                  p ? " gl_VertexID" : "");
+         check_thirds(name, want);
+      }
+   }
+   GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR, "%s vertex offsets: GL error 0x%x", label, err);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(2, bufs);
+   p_glUseProgram(0);
+   p_glDeleteProgram(progs[0]);
+   p_glDeleteProgram(progs[1]);
    wink_make_current(NULL, NULL, NULL);
    wink_context_destroy(ctx);
 }
@@ -2412,6 +2666,8 @@ run_pass(const char *label)
    exercise("compat", WINK_API_OPENGL_COMPAT, surface);
    compressed(label, surface);
    multidraw_quads(label, surface);
+   vertex_offsets(label, surface);
+   indexed_indirect(label, surface);
    client_arrays(label, surface);
    big_uploads(label, surface);
    glthread_queries(label, surface);
