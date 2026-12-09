@@ -613,8 +613,25 @@ wvk_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice, VkS
          vk_outarray_append_typed(VkPresentModeKHR, &out, m) *m = headless[i];
       return vk_outarray_status(&out);
    }
-   for (size_t i = 0; i < caps.presentModeCount; ++i)
-      vk_outarray_append_typed(VkPresentModeKHR, &out, m) *m = vk_present_mode(caps.presentModes[i]);
+   bool mailbox = false, immediate = false;
+   for (size_t i = 0; i < caps.presentModeCount; ++i) {
+      const VkPresentModeKHR mode = vk_present_mode(caps.presentModes[i]);
+      mailbox |= mode == VK_PRESENT_MODE_MAILBOX_KHR;
+      immediate |= mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+      vk_outarray_append_typed(VkPresentModeKHR, &out, m) *m = mode;
+   }
+   /* A canvas takes one mode, Fifo (emdawnwebgpu's configure asserts it), and
+    * shows what a task last drew when the task ends: MAILBOX's contract, and
+    * IMMEDIATE's without the tearing it permits. Offer both; only FIFO waits
+    * for the display (wvk_platform_present_yield), as GL's swap interval
+    * decides there. With FIFO alone, Minecraft's Vulkan backend was held to
+    * the display's rate with vsync off, where GL on the same canvas was not. */
+   if (surface->canvas) {
+      if (!mailbox)
+         vk_outarray_append_typed(VkPresentModeKHR, &out, m) *m = VK_PRESENT_MODE_MAILBOX_KHR;
+      if (!immediate)
+         vk_outarray_append_typed(VkPresentModeKHR, &out, m) *m = VK_PRESENT_MODE_IMMEDIATE_KHR;
+   }
    wgpuSurfaceCapabilitiesFreeMembers(caps);
    return vk_outarray_status(&out);
 }
@@ -665,7 +682,8 @@ configure_surface(struct wvk_device *dev, struct wvk_swapchain *sc)
    config.width = sc->extent.width;
    config.height = sc->extent.height;
    config.alphaMode = sc->alpha;
-   config.presentMode = wgpu_present_mode(sc->present_mode);
+   /* a canvas is configured Fifo whatever the mode: sc->fifo paces it */
+   config.presentMode = sc->surface->canvas ? WGPUPresentMode_Fifo : wgpu_present_mode(sc->present_mode);
    wgpuSurfaceConfigure(sc->surface->wgpu, &config);
 }
 
@@ -762,6 +780,9 @@ wvk_CreateSwapchainKHR(VkDevice _device, const VkSwapchainCreateInfoKHR *pCreate
       surface->swapchain->retired = true;
    surface->swapchain = sc;
 
+   if (getenv("WINK_VK_CENSUS"))
+      fprintf(stderr, "wvk: swapchain %ux%u, %u images, %s%s\n", sc->extent.width, sc->extent.height, sc->image_count,
+              vk_PresentModeKHR_to_str(sc->present_mode), sc->fifo ? " (waits for the display)" : "");
    *pSwapchain = wvk_swapchain_to_handle(sc);
    return VK_SUCCESS;
 
