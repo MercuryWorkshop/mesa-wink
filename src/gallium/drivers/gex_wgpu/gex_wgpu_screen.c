@@ -2028,6 +2028,12 @@ struct gex_wgpu_screen {
    } pipeline_cache[GEX_WGPU_PIPELINE_CACHE_SLOTS];
    uint64_t pipeline_cache_hits, pipeline_cache_misses;
    uint64_t pipeline_cache_clock;
+   /* GEX_WGPU pipeline memo (draw_vbo_inner): bumped when a cached pipeline is
+    * released (an eviction), and when a rasterizer, blend, depth-stencil,
+    * vertex-elements or sampler state is deleted -- after which its address can
+    * come back as a different object, and the memo keys on addresses. */
+   uint64_t pipeline_evict_gen;
+   uint64_t cso_gen;
    /* Device limits, so caps report what this device can honour rather than
     * what the driver was compiled to hold. Advertising more than the device
     * allows does not fail here -- it fails later, at pipeline creation, on
@@ -2341,6 +2347,12 @@ struct gex_wgpu_repeat_cmd {
 struct gex_wgpu_context {
    struct pipe_context base;
    bool failed;
+   /* The pipeline memo (draw_vbo_inner, GEX_WGPU_NO_PIPELINE_MEMO): bumped by the
+    * setters whose state feeds a pipeline and is not compared by value there --
+    * the framebuffer, a changed polygon stipple, shader images. */
+   uint64_t pipe_serial;
+   struct gex_wgpu_pipe_memo *pipe_memo;
+   unsigned pipe_memo_next;
    /* How deep draw_vbo is in itself. u_primconvert and the primitive-restart
     * split both re-enter it, and either can be handed a draw it converts to
     * something it converts again -- which is unbounded recursion on a 16 MiB
@@ -17538,7 +17550,7 @@ static void
 gex_wgpu_delete_rasterizer_state(struct pipe_context *pipe, void *state)
 {
    GEX_ENTRY_TIMER();
-   (void)pipe;
+   p_atomic_inc(&gex_screen(pipe->screen)->cso_gen);   /* the pipeline memo keys on CSO addresses */
    FREE(state);
 }
 
@@ -17685,7 +17697,7 @@ static void
 gex_wgpu_delete_dsa_state(struct pipe_context *pipe, void *state)
 {
    GEX_ENTRY_TIMER();
-   (void)pipe;
+   p_atomic_inc(&gex_screen(pipe->screen)->cso_gen);   /* the pipeline memo keys on CSO addresses */
    FREE(state);
 }
 
@@ -17963,7 +17975,7 @@ static void
 gex_wgpu_delete_blend_state(struct pipe_context *pipe, void *state)
 {
    GEX_ENTRY_TIMER();
-   (void)pipe;
+   p_atomic_inc(&gex_screen(pipe->screen)->cso_gen);   /* the pipeline memo keys on CSO addresses */
    FREE(state);
 }
 
@@ -18930,7 +18942,7 @@ static void
 gex_wgpu_delete_vertex_elements_state(struct pipe_context *pipe, void *state)
 {
    GEX_ENTRY_TIMER();
-   (void)pipe;
+   p_atomic_inc(&gex_screen(pipe->screen)->cso_gen);   /* the pipeline memo keys on CSO addresses */
    FREE(state);
 }
 
@@ -23541,7 +23553,7 @@ gex_wgpu_delete_sampler_state(struct pipe_context *pipe, void *state)
    /* The cached bind groups naming this sampler stay; see
     * gex_wgpu_sampler_view_destroy. */
    GEX_ENTRY_TIMER();
-   (void)pipe;
+   p_atomic_inc(&gex_screen(pipe->screen)->cso_gen);   /* the pipeline memo keys on sampler addresses */
    if (sampler && sampler->flipped_comparison)
       wgpuSamplerRelease(sampler->flipped_comparison);
    if (sampler && sampler->nonfiltering)
@@ -26101,6 +26113,8 @@ gex_wgpu_set_polygon_stipple(struct pipe_context *pipe,
     * is enabled, so the pattern alone says nothing about whether it applies;
     * the rasterizer state's poly_stipple_enable does. */
    STATIC_ASSERT(sizeof(ctx->poly_stipple) == sizeof(stipple->stipple));
+   if (memcmp(ctx->poly_stipple, stipple->stipple, sizeof(ctx->poly_stipple)) != 0)
+      ++ctx->pipe_serial;   /* the pipeline memo; st/mesa sends this before every draw */
    memcpy(ctx->poly_stipple, stipple->stipple, sizeof(ctx->poly_stipple));
    ctx->poly_stipple_set = false;
    for (unsigned i = 0; i < ARRAY_SIZE(stipple->stipple); ++i)
@@ -27889,6 +27903,7 @@ gex_wgpu_set_shader_images(struct pipe_context *pipe, mesa_shader_stage shader,
                            const struct pipe_image_view *images)
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   ++ctx->pipe_serial;   /* the pipeline memo: an image without a format picks its layout */
    if (shader >= MESA_SHADER_STAGES ||
        start_slot + count + unbind_num_trailing_slots >
           GEX_WGPU_MAX_SHADER_IMAGES) {
@@ -29887,6 +29902,70 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
    return true;
 }
 
+/* A buffer copy recorded into the pending batch, outside any pass, where
+ * gex_wgpu_copy_buffer_region submits before it and then submits a command
+ * buffer of its own: two submits a copy. Minecraft 26.2 makes three a frame
+ * (glCopyBufferSubData out of its staging ring), most of its 9 submits a frame
+ * against 1.16.1's 2, and every submit ends the pass and forgets the state the
+ * next draw then re-emits (findings 2026-11-15 "wink on 26.2", 2026-11-17).
+ *
+ * Ordering: both sides are touched into the batch, so a later glBufferSubData
+ * or map of either is renamed, staged into the batch or submits first
+ * (gex_wgpu_buffer_subdata, gex_wgpu_batch_conflicts), and a persistently
+ * mapped source's CPU writes reach the GPU in the submit's own upload, ahead of
+ * the batch. Taken only for an aligned copy between two different buffers whose
+ * destination is not persistently write-mapped: that one relies on the flush
+ * before the copy having uploaded its whole shadow (see copy_buffer_region),
+ * and keeps the immediate path. GEX_WGPU_NO_COPY_INBATCH=1 submits as before. */
+uint64_t gex_wgpu_copies_in_batch;
+
+static bool
+gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
+                              struct pipe_resource *dst, unsigned dstx,
+                              struct pipe_resource *src,
+                              const struct pipe_box *box)
+{
+   static int off = -1;   /* benign race: every thread reads the same */
+   if (off < 0)
+      off = GEX_GETENV_ONCE("GEX_WGPU_NO_COPY_INBATCH") != NULL;
+   if (off || ctx->failed || box->width <= 0)
+      return false;
+   struct gex_wgpu_resource *gex_dst = gex_resource(dst);
+   struct gex_wgpu_resource *gex_src = gex_resource(src);
+   const uint64_t size = (uint64_t)box->width;
+   const uint64_t src_offset = (uint64_t)box->x;
+   const uint64_t dst_offset = (uint64_t)dstx;
+   if (!gex_dst->buffer || !gex_src->buffer ||
+       gex_dst->buffer == gex_src->buffer ||
+       ((src_offset | dst_offset | size) & 3u) != 0 ||
+       src_offset + size > gex_src->allocation_size ||
+       dst_offset + size > gex_dst->allocation_size ||
+       (gex_dst->persistent_usage & PIPE_MAP_WRITE))
+      return false;
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (!encoder)
+      return false;
+   wgpuCommandEncoderCopyBufferToBuffer(encoder, gex_src->buffer, src_offset,
+                                        gex_dst->buffer, dst_offset, size);
+   gex_wgpu_batch_touch(ctx, src);
+   gex_wgpu_batch_touch(ctx, dst);
+   /* The CPU shadow, as copy_buffer_region keeps it: a copy of CPU-known bytes
+    * keeps the destination's shadow current, anything else stops trusting it. */
+   if (!gex_src->gpu_written && !gex_dst->gpu_written &&
+       gex_src->shadow && (gex_dst->shadow || !gex_dst->bytes_written) &&
+       gex_wgpu_shadow_ensure(gex_dst)) {
+      memmove(gex_dst->shadow + dst_offset, gex_src->shadow + src_offset, size);
+      gex_dst->bytes_written += size;
+   } else {
+      gex_dst->gpu_written = true;
+   }
+   ++gex_wgpu_copies_in_batch;
+   if (ctx->batch_touched_overflowed)
+      gex_wgpu_submit_pending(ctx);
+   return true;
+}
+
 static void
 gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               struct pipe_resource *dst, unsigned dst_level,
@@ -29894,6 +29973,10 @@ gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               struct pipe_resource *src, unsigned src_level,
                               const struct pipe_box *box)
 {
+   if (dst && src && dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
+       gex_wgpu_copy_buffer_in_batch((struct gex_wgpu_context *)pipe, dst, dstx,
+                                     src, box))
+      return;
    gex_wgpu_submit_pending((struct gex_wgpu_context *)pipe);
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    if (ctx->failed)
@@ -31006,6 +31089,7 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
 {
    GEX_ENTRY_TIMER();
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
    /* A colour target rendered through a scratch texture is copied back at
     * submit, and that reads ctx->colors -- so anything still pending for the
     * *outgoing* framebuffer has to be submitted while those still name it. */
@@ -41601,10 +41685,48 @@ gex_wgpu_timing_sample(void)
 static uint32_t
 gex_wgpu_cache_hash(const void *data, size_t bytes)
 {
-   /* XXH3 rather than a byte-at-a-time FNV-1a. Every draw hashes its bind
-    * group layouts and its whole serialised pipeline descriptor -- kilobytes
-    * -- and with a dependent multiply per byte that was a third of the render
-    * thread for a shaderpack's few thousand draws a frame. */
+   /* Up to 1 KiB -- a bind group entry's six words, a bind group layout's
+    * entries, a pipeline layout -- a word at a time: one 64-bit multiply and a
+    * shift per eight bytes, then murmur3's finaliser. XXH3 on these sizes
+    * mixes 16 bytes at a time with a 64x64->128 multiply, and on wasm32 clang
+    * emits that (or recognises the portable form of it, under XXH_INLINE_ALL)
+    * as a call to compiler-rt's __multi3: XXH3 and __multi3 were 6.8% of the
+    * browser main thread in Minecraft 26.2, most of it here, called several
+    * times a draw (2026-11-17, findings "wink item 12"). The caches compare
+    * whole keys after the hash, so only the distribution matters. Longer keys
+    * (the serialised pipeline descriptor) keep XXH3, whose long-input loop has
+    * no such multiply. GEX_WGPU_XXH3_ALL=1 hashes everything with XXH3. */
+   static int xxh3_all = -1;   /* benign race: every thread reads the same */
+   if (xxh3_all < 0)
+      xxh3_all = GEX_GETENV_ONCE("GEX_WGPU_XXH3_ALL") != NULL;
+   if (bytes <= 1024 && !xxh3_all) {
+      const uint8_t *p = data;
+      uint64_t h = 0x9E3779B97F4A7C15ull ^ ((uint64_t)bytes * 0xC2B2AE3D27D4EB4Full);
+      size_t i = 0;
+      for (; i + 8 <= bytes; i += 8) {
+         uint64_t w;
+         memcpy(&w, p + i, 8);
+         h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+         h ^= h >> 32;
+      }
+      if (i < bytes) {
+         uint64_t w = 0;
+         memcpy(&w, p + i, bytes - i);
+         h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+         h ^= h >> 32;
+      }
+      h ^= h >> 33;
+      h *= 0xFF51AFD7ED558CCDull;
+      h ^= h >> 33;
+      h *= 0xC4CEB9FE1A85EC53ull;
+      h ^= h >> 33;
+      const uint32_t h32 = (uint32_t)(h ^ (h >> 32));
+      return h32 ? h32 : 1u;
+   }
+   /* XXH3 rather than a byte-at-a-time FNV-1a. Every draw hashes its whole
+    * serialised pipeline descriptor -- kilobytes -- and with a dependent
+    * multiply per byte that was a third of the render thread for a
+    * shaderpack's few thousand draws a frame. */
    const uint64_t h64 = XXH3_64bits(data, bytes);
    const uint32_t h = (uint32_t)(h64 ^ (h64 >> 32));
    return h ? h : 1u;
@@ -43898,11 +44020,16 @@ gex_wgpu_pipeline_key(const WGPURenderPipelineDescriptor *desc,
    return key.overflowed ? 0u : (unsigned)(capacity - key.left);
 }
 
+/* `*out_slot`, when asked for, is the cache slot the returned pipeline lives in
+ * (NULL when it is not cached): the pipeline memo touches it on a hit. */
 static WGPURenderPipeline
-gex_wgpu_cached_pipeline(struct gex_wgpu_screen *screen,
-                         const WGPURenderPipelineDescriptor *desc,
-                         bool *cached)
+gex_wgpu_cached_pipeline_slot(struct gex_wgpu_screen *screen,
+                              const WGPURenderPipelineDescriptor *desc,
+                              bool *cached,
+                              struct gex_wgpu_pipeline_cache_slot **out_slot)
 {
+   if (out_slot)
+      *out_slot = NULL;
    simple_mtx_lock(&screen->cache_lock);
    uint8_t key[GEX_WGPU_PIPELINE_KEY_MAX];
    const unsigned length = gex_wgpu_pipeline_key(desc, key, sizeof(key));
@@ -43950,6 +44077,8 @@ gex_wgpu_cached_pipeline(struct gex_wgpu_screen *screen,
           memcmp(candidate->key, key, length) == 0) {
          candidate->last_used = now;
          ++screen->pipeline_cache_hits;
+         if (out_slot)
+            *out_slot = candidate;
          { const WGPURenderPipeline gex_ret = candidate->pipeline;
            simple_mtx_unlock(&screen->cache_lock);
            return gex_ret; }
@@ -43987,11 +44116,13 @@ gex_wgpu_cached_pipeline(struct gex_wgpu_screen *screen,
        * epoch it was built under instead, just below. */
       wgpuRenderPipelineRelease(slot->pipeline);
       ++screen->handle_epoch;
+      ++screen->pipeline_evict_gen;
    }
    if (slot->key_capacity < length) {
       uint8_t *grown = realloc(slot->key, length);
       if (!grown) {
          slot->used = false;
+         ++screen->pipeline_evict_gen;
          *cached = false;
          { const WGPURenderPipeline gex_ret = pipeline;
            simple_mtx_unlock(&screen->cache_lock);
@@ -44007,9 +44138,19 @@ gex_wgpu_cached_pipeline(struct gex_wgpu_screen *screen,
    slot->last_used = now;
    memcpy(slot->key, key, length);
    slot->pipeline = pipeline;
+   if (out_slot)
+      *out_slot = slot;
    { const WGPURenderPipeline gex_ret = pipeline;
      simple_mtx_unlock(&screen->cache_lock);
      return gex_ret; }
+}
+
+static WGPURenderPipeline
+gex_wgpu_cached_pipeline(struct gex_wgpu_screen *screen,
+                         const WGPURenderPipelineDescriptor *desc,
+                         bool *cached)
+{
+   return gex_wgpu_cached_pipeline_slot(screen, desc, cached, NULL);
 }
 
 /* Bind groups evicted while a draw was still assembling. Released here, one
@@ -47087,6 +47228,273 @@ gex_wgpu_draw_quads_indirect(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* ---- The pipeline memo ----
+ *
+ * draw_vbo_inner re-derives a draw's render pipeline every time: the fragment
+ * module (gex_wgpu_fragment_module, a variant search), the vertex module
+ * (gex_wgpu_interp_variant_get), up to four bind group layouts and a pipeline
+ * layout (content caches), and the pipeline itself (the whole descriptor
+ * serialised -- up to 4 KiB -- hashed and compared). In Minecraft 26.2, about
+ * a thousand draws a frame through a handful of pipelines, those lookups and
+ * the hashing under them were a fifth of the browser main thread (findings
+ * 2026-11-17, "wink item 12").
+ *
+ * The memo is a few entries per context, each holding those lookups' answers
+ * under a key that pins every input they read (the field map is in the
+ * findings note): the bound shader, rasterizer, blend, depth-stencil and
+ * vertex-elements objects by address, guarded against address reuse by
+ * screen->cso_gen (bumped by every delete of those and of samplers) and
+ * screen->pipeline_epoch (shader deletes); ctx->pipe_serial for the framebuffer,
+ * a changed polygon stipple and shader images; and by value, every draw: the
+ * draw's mode and index size, the wide-point tuple, the stencil face, the
+ * line-edge location, the tile offset, the viewport flip and fold, the vertex
+ * buffer slot map, the record buffer's presence, the default-attribute
+ * buffer, and for each sampler slot, buffer texture and uniform block the
+ * shaders use: the sampler object, the view's format / target / swizzle /
+ * texture shape (a signature, not the view's address), and the block's
+ * binding size. A hit skips only those lookups: everything else the span does
+ * per draw -- draw-parameter staging, feedback snapshots, the logic-op
+ * destination views, labels -- runs exactly as before.
+ *
+ * A pipeline the memo holds is the pipeline cache's (draws whose pipeline is
+ * uncached never store); screen->pipeline_evict_gen, bumped when the cache
+ * releases one, invalidates every entry, and a hit stamps its cache slot as
+ * recently used so a hot pipeline does not age into the victim.
+ *
+ * Bypassed: framebuffer fetch (its serial pass builds a second pipeline from
+ * the whole descriptor), a two-sided stencil split (it rewrites the rasterizer
+ * in place under one address), an unbound uniform block (the slow path
+ * declines), and keys longer than the buffer.
+ *
+ * GEX_WGPU_NO_PIPELINE_MEMO=1 turns it off. GEX_WGPU_PIPELINE_MEMO_VERIFY=1
+ * makes every hit run the full derivation too and compare: a key that missed
+ * an input shows up as `verify mismatches` (must read 0) and the first eight
+ * are named. */
+#define GEX_WGPU_PIPE_MEMO_N 4
+#define GEX_WGPU_PIPE_MEMO_VAR 1024
+
+struct gex_wgpu_pipe_memo_key {
+   uint64_t vs, fs, rasterizer, blend, dsa, ve, default_attributes;
+   uint64_t pipeline_epoch, cso_gen, pipe_serial;
+   uint32_t mode, index_size;
+   uint32_t pe_active, pe_per_vertex_size, pe_corner, pe_coord;
+   uint32_t stencil_face, line_edge_location, ms_tile_x;
+   uint32_t vertex_flipped, fold_viewport, vb_slot_count, records;
+   float viewport_fold[6];
+   uint8_t vb_buffer[GEX_WGPU_MAX_VERTEX_BUFFERS];
+   uint8_t vb_instanced[GEX_WGPU_MAX_VERTEX_BUFFERS];
+   uint32_t var_len;
+   uint8_t var[GEX_WGPU_PIPE_MEMO_VAR];   /* only var_len bytes are compared */
+};
+
+struct gex_wgpu_pipe_memo {
+   bool used;
+   uint32_t hash;
+   uint64_t evict_gen;
+   struct gex_wgpu_pipeline_cache_slot *slot;
+   WGPUShaderModule fs_module, vs_module;
+   uint32_t omitted_texture_slots, demoted_ms_slots, shared_samplers;
+   uint8_t sampler_share[GEX_WGPU_MAX_SAMPLERS];
+   unsigned group_count;
+   WGPUBindGroupLayout group_layouts[4];
+   WGPUPipelineLayout pipeline_layout;
+   WGPURenderPipeline pipeline;
+   struct gex_wgpu_pipe_memo_key key;
+};
+
+uint64_t gex_wgpu_pipe_memo_hits, gex_wgpu_pipe_memo_misses,
+   gex_wgpu_pipe_memo_bypass, gex_wgpu_pipe_memo_mismatch;
+
+static int
+gex_wgpu_pipe_memo_mode(void)
+{
+   static int mode = -1;   /* benign race: every thread reads the same */
+   if (mode < 0)
+      mode = GEX_GETENV_ONCE("GEX_WGPU_NO_PIPELINE_MEMO") ? 0
+           : GEX_GETENV_ONCE("GEX_WGPU_PIPELINE_MEMO_VERIFY") ? 2 : 1;
+   return mode;
+}
+
+static bool
+gex_wgpu_pipe_memo_put(struct gex_wgpu_pipe_memo_key *k, const void *data,
+                       size_t bytes)
+{
+   if (k->var_len + bytes > sizeof(k->var))
+      return false;
+   memcpy(k->var + k->var_len, data, bytes);
+   k->var_len += (uint32_t)bytes;
+   return true;
+}
+
+/* A view's pipeline-relevant shape (see gex_wgpu_fragment_module,
+ * interp_variant_get's swizzle and query-geometry keys, the binding checks):
+ * never its address, which st/mesa recycles. */
+static bool
+gex_wgpu_pipe_memo_view(struct gex_wgpu_pipe_memo_key *k,
+                        const struct pipe_sampler_view *view)
+{
+   uint32_t sig[12];
+   memset(sig, 0, sizeof(sig));
+   if (view) {
+      sig[0] = 1u | ((uint32_t)view->format << 8);
+      sig[1] = (uint32_t)view->target | ((uint32_t)view->swizzle_r << 8) |
+               ((uint32_t)view->swizzle_g << 12) |
+               ((uint32_t)view->swizzle_b << 16) |
+               ((uint32_t)view->swizzle_a << 20);
+      sig[2] = view->is_tex2d_from_buf;
+      if (view->target == PIPE_BUFFER) {
+         sig[3] = view->u.buf.offset;
+         sig[4] = view->u.buf.size;
+      } else {
+         sig[3] = view->u.tex.first_level | ((uint32_t)view->u.tex.last_level << 8);
+         sig[4] = view->u.tex.first_layer | ((uint32_t)view->u.tex.last_layer << 16);
+      }
+      const struct pipe_resource *tex = view->texture;
+      if (tex) {
+         const struct gex_wgpu_resource *res = gex_resource((struct pipe_resource *)tex);
+         sig[5] = 1u | ((uint32_t)tex->target << 8) | ((uint32_t)tex->nr_samples << 16);
+         sig[6] = tex->width0;
+         sig[7] = tex->height0 | ((uint32_t)tex->depth0 << 16);
+         sig[8] = tex->array_size | ((uint32_t)tex->last_level << 16);
+         sig[9] = res->ms_tile_layers;
+         sig[10] = res->ms_tile_width;
+         sig[11] = (uint32_t)tex->format;
+      }
+   }
+   return gex_wgpu_pipe_memo_put(k, sig, sizeof(sig));
+}
+
+static bool
+gex_wgpu_pipe_memo_stage(struct gex_wgpu_pipe_memo_key *k,
+                         const struct gex_wgpu_shader *sh,
+                         struct pipe_sampler_view *const *views,
+                         struct gex_wgpu_sampler *const *samplers,
+                         const struct pipe_constant_buffer *constants)
+{
+   for (unsigned i = 0; i < sh->texture_count; ++i)
+      if (!gex_wgpu_pipe_memo_view(k, views[sh->texture_slots[i]]))
+         return false;
+   for (unsigned i = 0; i < sh->buftex_count; ++i)
+      if (!gex_wgpu_pipe_memo_view(k, views[sh->buftex_slots[i]]))
+         return false;
+   for (unsigned i = 0; i < sh->sampler_count; ++i) {
+      const uint64_t sampler = (uint64_t)(uintptr_t)samplers[sh->sampler_slots[i]];
+      if (!gex_wgpu_pipe_memo_put(k, &sampler, sizeof(sampler)))
+         return false;
+   }
+   for (unsigned i = 0; i < sh->ubo_count; ++i) {
+      const struct pipe_constant_buffer *cb = &constants[sh->ubo_slots[i]];
+      if (!cb->buffer)
+         return false;   /* the slow path declines it, in order */
+      const uint64_t size = gex_wgpu_constant_binding_size(cb, sh->ubo_required[i]);
+      if (!gex_wgpu_pipe_memo_put(k, &size, sizeof(size)))
+         return false;
+   }
+   return true;
+}
+
+/* Builds the key; false when the draw bypasses the memo. */
+static bool
+gex_wgpu_pipe_memo_key_build(struct gex_wgpu_context *ctx,
+                             struct gex_wgpu_screen *screen,
+                             const struct pipe_draw_info *info,
+                             bool vertex_flipped, bool fold_viewport,
+                             const float viewport_fold[6],
+                             unsigned vb_slot_count, const uint8_t *vb_buffer,
+                             const bool *vb_instanced,
+                             struct gex_wgpu_pipe_memo_key *k)
+{
+   if (!ctx->vs || !ctx->fs || ctx->fs->fb_fetch || ctx->facing_split)
+      return false;
+   memset(k, 0, offsetof(struct gex_wgpu_pipe_memo_key, var));
+   k->vs = (uintptr_t)ctx->vs;
+   k->fs = (uintptr_t)ctx->fs;
+   k->rasterizer = (uintptr_t)ctx->rasterizer;
+   k->blend = (uintptr_t)ctx->blend;
+   k->dsa = (uintptr_t)ctx->dsa;
+   k->ve = (uintptr_t)ctx->vertex_elements;
+   k->default_attributes = (uintptr_t)screen->default_attributes;
+   k->pipeline_epoch = p_atomic_read(&screen->pipeline_epoch);
+   k->cso_gen = p_atomic_read(&screen->cso_gen);
+   k->pipe_serial = ctx->pipe_serial;
+   k->mode = info->mode;
+   k->index_size = info->index_size;
+   k->pe_active = ctx->point_expand.active;
+   if (ctx->point_expand.active) {
+      k->pe_per_vertex_size = ctx->point_expand.per_vertex_size;
+      k->pe_corner = ctx->point_expand.corner_location;
+      k->pe_coord = ctx->point_expand.coord_location;
+   }
+   k->stencil_face = ctx->stencil_face;
+   k->line_edge_location = ctx->line_edge_location;
+   k->ms_tile_x = ctx->ms_tile_x;
+   k->vertex_flipped = vertex_flipped;
+   k->fold_viewport = fold_viewport;
+   memcpy(k->viewport_fold, viewport_fold, sizeof(k->viewport_fold));
+   k->vb_slot_count = vb_slot_count;
+   for (unsigned i = 0; i < vb_slot_count && i < GEX_WGPU_MAX_VERTEX_BUFFERS; ++i) {
+      k->vb_buffer[i] = vb_buffer[i];
+      k->vb_instanced[i] = vb_instanced[i];
+   }
+   k->records = ctx->passthrough_records != NULL;
+   return gex_wgpu_pipe_memo_stage(k, ctx->fs, ctx->sampler_views, ctx->samplers,
+                                   ctx->constant_buffers[MESA_SHADER_FRAGMENT]) &&
+          gex_wgpu_pipe_memo_stage(k, ctx->vs, ctx->vertex_sampler_views,
+                                   ctx->vertex_samplers,
+                                   ctx->constant_buffers[MESA_SHADER_VERTEX]);
+}
+
+static size_t
+gex_wgpu_pipe_memo_key_bytes(const struct gex_wgpu_pipe_memo_key *k)
+{
+   return offsetof(struct gex_wgpu_pipe_memo_key, var) + k->var_len;
+}
+
+static struct gex_wgpu_pipe_memo *
+gex_wgpu_pipe_memo_find(struct gex_wgpu_context *ctx,
+                        struct gex_wgpu_screen *screen,
+                        const struct gex_wgpu_pipe_memo_key *k, uint32_t hash)
+{
+   if (!ctx->pipe_memo)
+      return NULL;
+   const uint64_t evict_gen = p_atomic_read(&screen->pipeline_evict_gen);
+   const size_t bytes = gex_wgpu_pipe_memo_key_bytes(k);
+   for (unsigned i = 0; i < GEX_WGPU_PIPE_MEMO_N; ++i) {
+      struct gex_wgpu_pipe_memo *e = &ctx->pipe_memo[i];
+      if (e->used && e->hash == hash && e->evict_gen == evict_gen &&
+          e->key.var_len == k->var_len && memcmp(&e->key, k, bytes) == 0)
+         return e;
+   }
+   return NULL;
+}
+
+static void
+gex_wgpu_pipe_memo_report(void)
+{
+   const uint64_t n = gex_wgpu_pipe_memo_hits + gex_wgpu_pipe_memo_misses +
+                      gex_wgpu_pipe_memo_bypass;
+   if (n >= 65536 && (n & (n - 1)) == 0)
+      fprintf(stderr, "gex-wgpu: pipeline memo: %llu hits, %llu misses, %llu "
+              "bypassed; verify mismatches %llu (GEX_WGPU_PIPELINE_MEMO_VERIFY "
+              "must read 0)\n", (unsigned long long)gex_wgpu_pipe_memo_hits,
+              (unsigned long long)gex_wgpu_pipe_memo_misses,
+              (unsigned long long)gex_wgpu_pipe_memo_bypass,
+              (unsigned long long)gex_wgpu_pipe_memo_mismatch);
+}
+
+/* GEX_WGPU_PIPELINE_MEMO_VERIFY: a hit whose answer differs from the full
+ * derivation's. `what` names the first field that differed. */
+static void
+gex_wgpu_pipe_memo_mismatch_note(const struct gex_wgpu_context *ctx,
+                                 const struct pipe_draw_info *info,
+                                 const char *what)
+{
+   if (gex_wgpu_pipe_memo_mismatch++ < 8)
+      fprintf(stderr, "gex-wgpu: pipeline memo verify MISMATCH: %s (mode %u, "
+              "index %u, vs %p fs %p)\n", what, (unsigned)info->mode,
+              (unsigned)info->index_size, (void *)ctx->vs, (void *)ctx->fs);
+}
+
 /* `gex_draws_at_entry` is a local of draw_vbo_inner, which is the only
  * function this macro is used in. */
 #define GEX_DRAW_DROP()                                                       \
@@ -48924,16 +49332,66 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * gex_wgpu_drop_unproduced_inputs then zeroes: gl_PrimitiveID reads 0,
     * which is wrong but is a wrong pixel rather than a dead process, and is
     * what the refusal this replaced gave up the whole program to avoid. */
+   /* The pipeline memo (see above this function): on a hit the four lookups
+    * below take its answers; everything else runs as before. The answers are
+    * copied out here, so nothing that happens later in this draw can change
+    * them. */
+   const int memo_mode = gex_wgpu_pipe_memo_mode();
+   struct gex_wgpu_pipe_memo_key memo_key;
+   bool memo_keyed = false;
+   uint32_t memo_hash = 0;
+   bool memo_have = false;
+   struct gex_wgpu_pipe_memo memo_val;   /* the hit's answers; its key unused */
+   if (memo_mode) {
+      memo_keyed = gex_wgpu_pipe_memo_key_build(
+         ctx, screen, info, vertex_flipped, fold_viewport, viewport_fold,
+         vb_slot_count, vb_buffer, vb_instanced, &memo_key);
+      if (memo_keyed) {
+         memo_hash = gex_wgpu_cache_hash(&memo_key,
+                                         gex_wgpu_pipe_memo_key_bytes(&memo_key));
+         const struct gex_wgpu_pipe_memo *e =
+            gex_wgpu_pipe_memo_find(ctx, screen, &memo_key, memo_hash);
+         if (e) {
+            memo_have = true;
+            memcpy(&memo_val, e, offsetof(struct gex_wgpu_pipe_memo, key));
+         }
+      }
+      if (memo_have)
+         ++gex_wgpu_pipe_memo_hits;
+      else if (memo_keyed)
+         ++gex_wgpu_pipe_memo_misses;
+      else
+         ++gex_wgpu_pipe_memo_bypass;
+      gex_wgpu_pipe_memo_report();
+   }
+   const bool memo_skip = memo_have && memo_mode == 1;
+   const bool memo_check = memo_have && memo_mode == 2;
    ctx->primitive_id_verts =
       (ctx->fs && ctx->fs->reads_primitive_id && !info->index_size)
          ? gex_wgpu_primitive_id_verts(info->mode) : 0u;
    const WGPUPrimitiveTopology fs_topology = gex_wgpu_topology(info->mode);
-   fragment.module = gex_wgpu_fragment_module(
-      ctx, fs_topology == WGPUPrimitiveTopology_PointList,
-      fs_topology == WGPUPrimitiveTopology_TriangleList ||
-      fs_topology == WGPUPrimitiveTopology_TriangleStrip,
-      &omitted_texture_slots, &demoted_ms_slots, &shared_samplers,
-      sampler_share);
+   if (memo_skip) {
+      fragment.module = memo_val.fs_module;
+      omitted_texture_slots = memo_val.omitted_texture_slots;
+      demoted_ms_slots = memo_val.demoted_ms_slots;
+      shared_samplers = memo_val.shared_samplers;
+      memcpy(sampler_share, memo_val.sampler_share, sizeof(sampler_share));
+   } else {
+      fragment.module = gex_wgpu_fragment_module(
+         ctx, fs_topology == WGPUPrimitiveTopology_PointList,
+         fs_topology == WGPUPrimitiveTopology_TriangleList ||
+         fs_topology == WGPUPrimitiveTopology_TriangleStrip,
+         &omitted_texture_slots, &demoted_ms_slots, &shared_samplers,
+         sampler_share);
+      if (memo_check &&
+          (fragment.module != memo_val.fs_module ||
+           omitted_texture_slots != memo_val.omitted_texture_slots ||
+           demoted_ms_slots != memo_val.demoted_ms_slots ||
+           shared_samplers != memo_val.shared_samplers ||
+           (shared_samplers &&
+            memcmp(sampler_share, memo_val.sampler_share, sizeof(sampler_share)) != 0)))
+         gex_wgpu_pipe_memo_mismatch_note(ctx, info, "fragment module");
+   }
    if (gex_timing) gex_wgpu_time_fsmod += (gex_wgpu_clock() - t_fsmod_start) * gex_wgpu_timing_every();
    if (!fragment.module)
       GEX_DRAW_DROP();
@@ -48947,9 +49405,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       wide_point.coord_location = ctx->point_expand.coord_location;
       wide_point.per_vertex_size = ctx->point_expand.per_vertex_size;
    }
-   WGPUShaderModule vertex_module = gex_wgpu_interp_variant_get(
-      ctx, vertex_flipped, fold_viewport ? viewport_fold : NULL,
-      ctx->point_expand.active ? &wide_point : NULL);
+   WGPUShaderModule vertex_module = memo_skip ? memo_val.vs_module
+      : gex_wgpu_interp_variant_get(
+           ctx, vertex_flipped, fold_viewport ? viewport_fold : NULL,
+           ctx->point_expand.active ? &wide_point : NULL);
+   if (memo_check && vertex_module != memo_val.vs_module)
+      gex_wgpu_pipe_memo_mismatch_note(ctx, info, "vertex module");
    if (!vertex_module)
       GEX_DRAW_DROP();
    pipeline_desc.vertex.module = vertex_module;
@@ -50679,18 +51140,22 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
       }
       /* Owned by the screen's cache, so nothing here releases it. */
-      group_layouts[group] =
-         gex_wgpu_cached_bind_group_layout(screen, group_label[group],
-                                           desc.entries, desc.entryCount);
+      group_layouts[group] = memo_skip ? memo_val.group_layouts[group]
+         : gex_wgpu_cached_bind_group_layout(screen, group_label[group],
+                                             desc.entries, desc.entryCount);
+      if (memo_check && group_layouts[group] != memo_val.group_layouts[group])
+         gex_wgpu_pipe_memo_mismatch_note(ctx, info, "bind group layout");
       if (!group_layouts[group]) {
          gex_fail(ctx);
          GEX_DRAW_DROP();
       }
    }
    if (group_count) {
-      explicit_pipeline_layout =
-         gex_wgpu_cached_pipeline_layout(screen, layout_label, group_layouts,
-                                         group_count);
+      explicit_pipeline_layout = memo_skip ? memo_val.pipeline_layout
+         : gex_wgpu_cached_pipeline_layout(screen, layout_label, group_layouts,
+                                           group_count);
+      if (memo_check && explicit_pipeline_layout != memo_val.pipeline_layout)
+         gex_wgpu_pipe_memo_mismatch_note(ctx, info, "pipeline layout");
       if (!explicit_pipeline_layout) {
          gex_fail(ctx);
          GEX_DRAW_DROP();
@@ -50709,8 +51174,51 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * label is not part of the key and a per-draw stack buffer cannot turn
     * every lookup into a miss. */
    pipeline_desc.label = (WGPUStringView){draw_label, WGPU_STRLEN};
-   WGPURenderPipeline pipeline =
-      gex_wgpu_cached_pipeline(screen, &pipeline_desc, &pipeline_cached);
+   struct gex_wgpu_pipeline_cache_slot *pipeline_slot = NULL;
+   WGPURenderPipeline pipeline;
+   if (memo_skip) {
+      /* The cache's own answer, stamped as used as a hit there would be. */
+      pipeline = memo_val.pipeline;
+      pipeline_cached = true;
+      simple_mtx_lock(&screen->cache_lock);
+      if (memo_val.slot && memo_val.slot->pipeline == pipeline) {
+         memo_val.slot->last_used = ++screen->pipeline_cache_clock;
+         ++screen->pipeline_cache_hits;
+      }
+      simple_mtx_unlock(&screen->cache_lock);
+   } else {
+      pipeline = gex_wgpu_cached_pipeline_slot(screen, &pipeline_desc,
+                                               &pipeline_cached, &pipeline_slot);
+      if (memo_check && pipeline != memo_val.pipeline)
+         gex_wgpu_pipe_memo_mismatch_note(ctx, info, "pipeline");
+      /* Kept only for a cached pipeline: an uncached one is this draw's to
+       * release. */
+      if (memo_keyed && !memo_have && pipeline && pipeline_cached && pipeline_slot &&
+          group_count <= 4) {
+         if (!ctx->pipe_memo)
+            ctx->pipe_memo = CALLOC(GEX_WGPU_PIPE_MEMO_N, sizeof(*ctx->pipe_memo));
+         if (ctx->pipe_memo) {
+            struct gex_wgpu_pipe_memo *e =
+               &ctx->pipe_memo[ctx->pipe_memo_next++ % GEX_WGPU_PIPE_MEMO_N];
+            e->used = true;
+            e->hash = memo_hash;
+            e->evict_gen = p_atomic_read(&screen->pipeline_evict_gen);
+            e->slot = pipeline_slot;
+            e->fs_module = fragment.module;
+            e->vs_module = vertex_module;
+            e->omitted_texture_slots = omitted_texture_slots;
+            e->demoted_ms_slots = demoted_ms_slots;
+            e->shared_samplers = shared_samplers;
+            memcpy(e->sampler_share, sampler_share, sizeof(e->sampler_share));
+            e->group_count = group_count;
+            for (unsigned g = 0; g < 4; ++g)
+               e->group_layouts[g] = g < group_count ? group_layouts[g] : NULL;
+            e->pipeline_layout = group_count ? explicit_pipeline_layout : NULL;
+            e->pipeline = pipeline;
+            memcpy(&e->key, &memo_key, gex_wgpu_pipe_memo_key_bytes(&memo_key));
+         }
+      }
+   }
    if (gex_timing)
       gex_wgpu_time_pipeline += (gex_wgpu_clock() - t_pipeline_start) * gex_wgpu_timing_every();
    const int64_t t_record_start = gex_timing ? gex_wgpu_clock() : 0;
@@ -52500,6 +53008,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    }
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    free(ctx->persistent);
+   FREE(ctx->pipe_memo);
    for (unsigned rt = 0; rt < 8; ++rt) {
       if (ctx->fetch_views[rt])
          wgpuTextureViewRelease(ctx->fetch_views[rt]);
