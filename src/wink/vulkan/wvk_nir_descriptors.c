@@ -15,8 +15,8 @@
  * These run after the resource variables are split, when every texture,
  * image and sampler is a variable at its (group, binding), and before
  * buffers become words, which the accesses here then do too. The records
- * are in the push binding (WVK_META_OFFSET), each group's where `meta_base`
- * says: the pipeline layout's order. The buffer accesses made here are
+ * are in the push binding (WVK_META_OFFSET), those the shader reads one
+ * after another (struct wvk_records). The buffer accesses made here are
  * bounded here, by the records, and ACCESS_IN_BOUNDS: not bounded again
  * as buffers of their own are (robustBufferAccess2).
  */
@@ -39,16 +39,43 @@ buffer_index(nir_builder *b, uint32_t group, uint32_t binding)
    return nir_channel(b, desc, 0);
 }
 
-/* Word `word` of the record of binding `slot` of `group`: in the push
- * binding, after the driver's data, where the pipeline layout puts the
- * group's records. */
-nir_def *
-wvk_nir_load_meta(nir_builder *b, const uint32_t *meta, uint32_t group, nir_def *slot, uint32_t word)
+uint32_t
+wvk_records_place(struct wvk_records *records, uint32_t group, uint32_t slot)
 {
-   const uint32_t first = WVK_META_OFFSET / 4 + meta[MIN2(group, 3)] + word;
-   nir_def *at = nir_ishl_imm(b, nir_iadd_imm(b, nir_imul_imm(b, slot, WVK_META_WORDS), first), 2);
-   return nir_load_ssbo(b, 1, 32, buffer_index(b, WVK_DRIVER_GROUP, WVK_DRIVER_SLOT_PUSH), at, .align_mul = 4,
-                        .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   const uint16_t at = (uint16_t)(MIN2(group, 3) << 10 | slot);
+   for (uint32_t i = 0; i < records->count; ++i) {
+      if (records->slots[i] == at)
+         return i * WVK_META_WORDS;
+   }
+   if (records->count == records->capacity) {
+      const uint32_t capacity = MAX2(records->capacity * 2, 16);
+      uint16_t *slots = realloc(records->slots, capacity * sizeof(*slots));
+      if (!slots)
+         return 0;
+      records->slots = slots;
+      records->capacity = capacity;
+   }
+   if (WVK_META_OFFSET + (records->count + 1) * WVK_META_WORDS * 4 > WVK_PUSH_WINDOW)
+      mesa_logw_once("a shader of more descriptors than their records have room for");
+   records->slots[records->count] = at;
+   return records->count++ * WVK_META_WORDS;
+}
+
+/* Word `word` of the record of binding `slot` of `group`: in the push
+ * binding, after the driver's data (struct wvk_records). */
+nir_def *
+wvk_nir_load_meta(nir_builder *b, struct wvk_records *records, uint32_t group, uint32_t slot, uint32_t word)
+{
+   const uint32_t place = wvk_records_place(records, group, slot) + word;
+   nir_def *push = buffer_index(b, WVK_DRIVER_GROUP, WVK_DRIVER_SLOT_PUSH);
+   const enum gl_access_qualifier access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+   nir_def *at = nir_imm_int(b, (WVK_META_OFFSET / 4 + place) * 4);
+   if (records->vertex) {
+      nir_def *first = nir_load_ssbo(b, 1, 32, push, nir_imm_int(b, WVK_DRIVER_RECORDS), .align_mul = 4,
+                                     .access = access);
+      at = nir_ishl_imm(b, nir_iadd_imm(b, first, place), 2);
+   }
+   return nir_load_ssbo(b, 1, 32, push, at, .align_mul = 4, .access = access);
 }
 
 static nir_def *
@@ -80,18 +107,17 @@ struct texel_format {
 };
 
 static struct texel_format
-texel_format(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot)
+texel_format(nir_builder *b, struct wvk_records *meta, uint32_t group, uint32_t slot)
 {
-   nir_def *s = nir_imm_int(b, slot);
-   nir_def *format = wvk_nir_load_meta(b, meta, group, s, WVK_META_TEXEL_FORMAT);
+   nir_def *format = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_FORMAT);
    return (struct texel_format){
       .type = nir_iand_imm(b, format, 0xff),
       .bytes = nir_ubitfield_extract_imm(b, format, 8, 8),
-      .count = wvk_nir_load_meta(b, meta, group, s, WVK_META_TEXEL_COUNT),
-      .start = wvk_nir_load_meta(b, meta, group, s, WVK_META_TEXEL_START),
-      .sizes = wvk_nir_load_meta(b, meta, group, s, WVK_META_TEXEL_SIZES),
-      .shifts = wvk_nir_load_meta(b, meta, group, s, WVK_META_TEXEL_SHIFTS),
-      .swizzle = wvk_nir_load_meta(b, meta, group, s, WVK_META_TEXEL_SWIZZLE),
+      .count = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_COUNT),
+      .start = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_START),
+      .sizes = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_SIZES),
+      .shifts = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_SHIFTS),
+      .swizzle = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_SWIZZLE),
    };
 }
 
@@ -128,7 +154,7 @@ unpack_11f11f10f(nir_builder *b, nir_def *packed)
  * words, converted as the type is, put where the format's swizzle says.
  * Nothing past the end. */
 static nir_def *
-texel_fetch(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot, nir_def *index, nir_alu_type dest, bool writable)
+texel_fetch(nir_builder *b, struct wvk_records *meta, uint32_t group, uint32_t slot, nir_def *index, nir_alu_type dest, bool writable)
 {
    const struct texel_format f = texel_format(b, meta, group, slot);
    nir_def *buffer = buffer_index(b, group, slot);
@@ -228,7 +254,7 @@ encode_channel(nir_builder *b, const struct texel_format *f, nir_def *value, nir
  * stored, parts of one with atomics, so that neighbours written at the
  * same time stay. Nothing past the end. */
 static void
-texel_store(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot, nir_def *index, nir_def *value, nir_alu_type src)
+texel_store(nir_builder *b, struct wvk_records *meta, uint32_t group, uint32_t slot, nir_def *index, nir_def *value, nir_alu_type src)
 {
    const struct texel_format f = texel_format(b, meta, group, slot);
    nir_def *buffer = buffer_index(b, group, slot);
@@ -265,7 +291,7 @@ texel_store(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot,
 
 /* An atomic on texel `index` of a 32-bit integer texel buffer. */
 static nir_def *
-texel_atomic(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot, nir_intrinsic_instr *intr, nir_def *index)
+texel_atomic(nir_builder *b, struct wvk_records *meta, uint32_t group, uint32_t slot, nir_intrinsic_instr *intr, nir_def *index)
 {
    const struct texel_format f = texel_format(b, meta, group, slot);
    nir_def *buffer = buffer_index(b, group, slot);
@@ -284,16 +310,16 @@ texel_atomic(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot
 }
 
 static nir_def *
-texel_count(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot, unsigned components)
+texel_count(nir_builder *b, struct wvk_records *meta, uint32_t group, uint32_t slot, unsigned components)
 {
-   nir_def *count = wvk_nir_load_meta(b, meta, group, nir_imm_int(b, slot), WVK_META_TEXEL_COUNT);
+   nir_def *count = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEXEL_COUNT);
    return nir_pad_vector_imm_int(b, count, 1, components);
 }
 
 static bool
 lower_texel_buffer_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   const uint32_t *meta = data;
+   struct wvk_records *meta = data;
    uint32_t group, slot;
    if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
@@ -350,9 +376,9 @@ lower_texel_buffer_instr(nir_builder *b, nir_instr *instr, void *data)
 }
 
 bool
-wvk_nir_lower_texel_buffers(nir_shader *nir, const uint32_t *meta_base)
+wvk_nir_lower_texel_buffers(nir_shader *nir, struct wvk_records *records)
 {
-   return nir_shader_instructions_pass(nir, lower_texel_buffer_instr, nir_metadata_none, (void *)meta_base);
+   return nir_shader_instructions_pass(nir, lower_texel_buffer_instr, nir_metadata_none, records);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -390,7 +416,7 @@ find_atomic_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 struct atomic_images {
-   const uint32_t *meta;
+   struct wvk_records *meta;
    struct set *vars;
 };
 
@@ -413,17 +439,16 @@ lower_atomic_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (!var || !_mesa_set_search(state->vars, var))
       return false;
    const uint32_t group = var->data.descriptor_set, slot = var->data.binding;
-   const uint32_t *meta = state->meta;
+   struct wvk_records *meta = state->meta;
    b->cursor = nir_before_instr(&intr->instr);
    if (intr->intrinsic == nir_intrinsic_image_deref_samples) {
       nir_def_replace(&intr->def, nir_imm_int(b, 1));
       return true;
    }
 
-   nir_def *s = nir_imm_int(b, slot);
-   nir_def *width = wvk_nir_load_meta(b, meta, group, s, WVK_META_IMG_WIDTH);
-   nir_def *height = wvk_nir_load_meta(b, meta, group, s, WVK_META_IMG_HEIGHT);
-   nir_def *layers = wvk_nir_load_meta(b, meta, group, s, WVK_META_IMG_LAYERS);
+   nir_def *width = wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_WIDTH);
+   nir_def *height = wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_HEIGHT);
+   nir_def *layers = wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_LAYERS);
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    const bool array = nir_intrinsic_image_array(intr);
    if (intr->intrinsic == nir_intrinsic_image_deref_size) {
@@ -446,9 +471,9 @@ lower_atomic_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    else if (array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE)
       z = nir_channel(b, coord, 2);
    nir_def *inside = nir_iand(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)), nir_ult(b, z, layers));
-   nir_def *word = nir_iadd(b, wvk_nir_load_meta(b, meta, group, s, WVK_META_IMG_BASE),
-                            nir_iadd(b, x, nir_iadd(b, nir_imul(b, y, wvk_nir_load_meta(b, meta, group, s, WVK_META_IMG_ROW)),
-                                                    nir_imul(b, z, wvk_nir_load_meta(b, meta, group, s, WVK_META_IMG_LAYER)))));
+   nir_def *word = nir_iadd(b, wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_BASE),
+                            nir_iadd(b, x, nir_iadd(b, nir_imul(b, y, wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_ROW)),
+                                                    nir_imul(b, z, wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_LAYER)))));
    nir_def *at = nir_ishl_imm(b, word, 2);
    nir_def *buffer = buffer_index(b, group, slot);
    nir_def *zero = nir_imm_int(b, 0);
@@ -484,9 +509,9 @@ lower_atomic_image_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-wvk_nir_lower_image_atomics(nir_shader *nir, const uint32_t *meta_base)
+wvk_nir_lower_image_atomics(nir_shader *nir, struct wvk_records *records)
 {
-   struct atomic_images state = { .meta = meta_base, .vars = _mesa_pointer_set_create(NULL) };
+   struct atomic_images state = { .meta = records, .vars = _mesa_pointer_set_create(NULL) };
    nir_shader_intrinsics_pass(nir, find_atomic_images, nir_metadata_all, state.vars);
    bool progress = false;
    if (state.vars->entries)
@@ -529,7 +554,7 @@ reads_texels(const nir_tex_instr *tex)
 static bool
 lower_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   const uint32_t *meta = data;
+   struct wvk_records *meta = data;
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
@@ -547,7 +572,7 @@ lower_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
    const bool is_float = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
    nir_def *zero = is_float ? nir_imm_float(b, 0.0f) : nir_imm_int(b, 0);
    nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
-   nir_def *code = wvk_nir_load_meta(b, meta, group, nir_imm_int(b, slot), WVK_META_TEX_SWIZZLE);
+   nir_def *code = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEX_SWIZZLE);
    nir_push_if(b, nir_ine_imm(b, code, 0));
    nir_def *swizzled;
    if (tex->op == nir_texop_tg4) {
@@ -586,18 +611,18 @@ lower_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
 }
 
 bool
-wvk_nir_lower_view_swizzles(nir_shader *nir, const uint32_t *meta_base)
+wvk_nir_lower_view_swizzles(nir_shader *nir, struct wvk_records *records)
 {
-   return nir_shader_instructions_pass(nir, lower_swizzle_instr, nir_metadata_none, (void *)meta_base);
+   return nir_shader_instructions_pass(nir, lower_swizzle_instr, nir_metadata_none, records);
 }
 
 /* ---------------------------------------------------------------------- */
 /* Samplers */
 
 static nir_def *
-sampler_word(nir_builder *b, const uint32_t *meta, uint32_t group, uint32_t slot, unsigned word)
+sampler_word(nir_builder *b, struct wvk_records *meta, uint32_t group, uint32_t slot, unsigned word)
 {
-   return wvk_nir_load_meta(b, meta, group, nir_imm_int(b, slot), word);
+   return wvk_nir_load_meta(b, meta, group, slot, word);
 }
 
 static nir_def *
@@ -684,13 +709,13 @@ apply_lod_bias(nir_builder *b, nir_tex_instr *tex, nir_def *bias)
 /* The border colour as a texel of the view: channels its format lacks are
  * 0, alpha 1 ("Conversion to RGBA"). */
 static void
-border_texel(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot, bool is_float, nir_def *out[4])
+border_texel(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot, bool is_float, nir_def *out[4])
 {
    const int texture = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    uint32_t tex_group, tex_slot;
    nir_def *channels = nir_imm_int(b, 0xf);
    if (texture >= 0 && deref_binding(tex->src[texture].src, &tex_group, &tex_slot))
-      channels = wvk_nir_load_meta(b, meta, tex_group, nir_imm_int(b, tex_slot), WVK_META_TEX_CHANNELS);
+      channels = wvk_nir_load_meta(b, meta, tex_group, tex_slot, WVK_META_TEX_CHANNELS);
    for (unsigned c = 0; c < 4; ++c) {
       nir_def *missing = c == 3 ? (is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1)) : nir_imm_int(b, 0);
       out[c] = nir_bcsel(b, nir_test_mask(b, channels, 1u << c),
@@ -702,7 +727,7 @@ border_texel(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t 
  * of the coordinates in texels of the base level; with the sampler's bias
  * and LOD range. Before the bias went into the instruction. */
 static nir_def *
-sample_lambda_raw(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
+sample_lambda_raw(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
                   nir_def *coord, unsigned spatial)
 {
    nir_def *lambda;
@@ -746,7 +771,7 @@ sample_lambda_raw(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint
 }
 
 static nir_def *
-sample_lambda(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
+sample_lambda(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
               nir_def *coord, unsigned spatial)
 {
    nir_def *lambda = sample_lambda_raw(b, meta, tex, group, slot, coord, spatial);
@@ -767,7 +792,7 @@ sample_lambda(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t
  * give: an explicit LOD raised to it, or gradients scaled up to it --
  * the sampler's bias, which apply_lod_bias adds after, left out. */
 static void
-lower_min_lod(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+lower_min_lod(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    const int idx = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
    if (idx < 0)
@@ -823,7 +848,7 @@ lower_min_lod(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t
 }
 
 static bool
-lower_query_lod(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+lower_query_lod(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (b->shader->info.stage != MESA_SHADER_FRAGMENT || coord_idx < 0)
@@ -850,7 +875,7 @@ static nir_def *wrap_texel(nir_builder *b, nir_def *t, nir_def *extent, nir_def 
  * says or the border, and their least or greatest, component by
  * component. */
 static nir_def *
-reduce_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot, nir_def *flags,
+reduce_sample(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot, nir_def *flags,
               nir_def *lambda)
 {
    const int texture_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
@@ -969,7 +994,7 @@ reduce_cube_sample(nir_builder *b, nir_tex_instr *tex, nir_def *flags)
 /* Around a float sample, where its sampler reduces: the reduction's result
  * instead of the average WebGPU filters to. */
 static void
-lower_reduction(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+lower_reduction(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    if (tex->is_shadow || tex->def.bit_size != 32 || nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref) < 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) < 0 || nir_tex_instr_src_index(tex, nir_tex_src_coord) < 0 ||
@@ -1008,7 +1033,7 @@ lower_reduction(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32
  * its own LOD, its border weighed in at its own size, the two mixed by the
  * LOD's fraction. `lambda` is the sampler's, clamped to its LOD range. */
 static nir_def *
-border_trilinear(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
+border_trilinear(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
                  nir_def *flags, nir_def *lambda, nir_def *coord)
 {
    const unsigned spatial = tex->coord_components - (tex->is_array ? 1 : 0);
@@ -1070,7 +1095,7 @@ border_trilinear(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint3
 }
 
 static bool
-lower_float_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
+lower_float_sample(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
                    bool reductions)
 {
    if (reductions)
@@ -1255,7 +1280,7 @@ cube_face(nir_builder *b, nir_def *dir, nir_def **face, nir_def **s, nir_def **t
  * array of its faces, at the texel nearest where the direction meets the
  * face, of the level the LOD selects. */
 static bool
-lower_integer_cube_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+lower_integer_cube_sample(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    const int texture_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -1307,7 +1332,7 @@ lower_integer_cube_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *t
  * the 2x2 texels about the coordinates in the base level, each wrapped as
  * the sampler says or the border, in gather's order. */
 static nir_def *
-integer_gather(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
+integer_gather(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
                nir_def *flags)
 {
    const int texture_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
@@ -1374,7 +1399,7 @@ integer_gather(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_
  * texel nearest the coordinates, wrapped as the sampler says, or the
  * border. */
 static bool
-lower_integer_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+lower_integer_sample(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE || tex->is_shadow)
       return false;
@@ -1470,7 +1495,7 @@ lower_integer_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, u
  * wrapped as the sampler's address modes say or the border's depth, each
  * compared with `ref`, weighed. */
 static nir_def *
-compare_level(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
+compare_level(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot,
               nir_def *flags, nir_def *level, nir_def *linear, nir_def *ref, nir_def *border_depth)
 {
    const int texture_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
@@ -1532,7 +1557,7 @@ compare_level(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t
  * none of: by hand, at the levels the LOD selects, linear between them
  * where mipmaps are. */
 static bool
-lower_shadow_explicit(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+lower_shadow_explicit(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    const int ref_idx = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
@@ -1569,7 +1594,7 @@ lower_shadow_explicit(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, 
  * follows adds -- and from there on a 2D array's sample, wrapped as the
  * sampler says. */
 static void
-face_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
+face_sample(nir_builder *b, struct wvk_records *meta, nir_tex_instr *tex, uint32_t group, uint32_t slot)
 {
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (coord_idx < 0)
@@ -1608,7 +1633,7 @@ face_sample(nir_builder *b, const uint32_t *meta, nir_tex_instr *tex, uint32_t g
 }
 
 struct sampler_state {
-   const uint32_t *meta;
+   struct wvk_records *meta;
    bool reductions;
 };
 
@@ -1616,7 +1641,7 @@ static bool
 lower_sampler_instr(nir_builder *b, nir_instr *instr, void *data)
 {
    const struct sampler_state *state = data;
-   const uint32_t *meta = state->meta;
+   struct wvk_records *meta = state->meta;
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
@@ -1675,9 +1700,9 @@ lower_sampler_instr(nir_builder *b, nir_instr *instr, void *data)
 }
 
 bool
-wvk_nir_lower_samplers(nir_shader *nir, const uint32_t *meta_base, bool reductions)
+wvk_nir_lower_samplers(nir_shader *nir, struct wvk_records *records, bool reductions)
 {
-   struct sampler_state state = { meta_base, reductions };
+   struct sampler_state state = { records, reductions };
    return nir_shader_instructions_pass(nir, lower_sampler_instr, nir_metadata_none, &state);
 }
 
@@ -1691,18 +1716,18 @@ wvk_nir_lower_samplers(nir_shader *nir, const uint32_t *meta_base, bool reductio
  * take any. */
 
 struct robust_images {
-   const uint32_t *meta;
+   struct wvk_records *meta;
    bool bounds, null;
 };
 
 /* The channels of the view a deref is of, or NULL for no descriptor. */
 static nir_def *
-view_channels(nir_builder *b, const uint32_t *meta, nir_src src, bool storage)
+view_channels(nir_builder *b, struct wvk_records *meta, nir_src src, bool storage)
 {
    uint32_t group, slot;
    if (!deref_binding(src, &group, &slot))
       return NULL;
-   return wvk_nir_load_meta(b, meta, group, nir_imm_int(b, slot),
+   return wvk_nir_load_meta(b, meta, group, slot,
                             storage ? WVK_META_IMG_CHANNELS : WVK_META_TEX_CHANNELS);
 }
 
@@ -1875,11 +1900,11 @@ robust_image_instr(nir_builder *b, nir_instr *instr, const struct robust_images 
 }
 
 bool
-wvk_nir_lower_robust_images(nir_shader *nir, const uint32_t *meta_base, bool bounds, bool null)
+wvk_nir_lower_robust_images(nir_shader *nir, struct wvk_records *records, bool bounds, bool null)
 {
    if (!bounds && !null)
       return false;
-   const struct robust_images r = { .meta = meta_base, .bounds = bounds, .null = null };
+   const struct robust_images r = { .meta = records, .bounds = bounds, .null = null };
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
       /* The instructions first: the ones made here are not to be made
@@ -1908,7 +1933,7 @@ wvk_nir_lower_robust_images(nir_shader *nir, const uint32_t *meta_base, bool bou
  * the record says at the draw. Before the samplers' lowering. */
 
 static bool
-view_min_lod_instr(nir_builder *b, nir_tex_instr *tex, const uint32_t *meta)
+view_min_lod_instr(nir_builder *b, nir_tex_instr *tex, struct wvk_records *meta)
 {
    const bool fetch = tex->op == nir_texop_txf;
    if (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl &&
@@ -1919,7 +1944,7 @@ view_min_lod_instr(nir_builder *b, nir_tex_instr *tex, const uint32_t *meta)
    if (texture < 0 || tex->sampler_dim == GLSL_SAMPLER_DIM_BUF || !deref_binding(tex->src[texture].src, &group, &slot))
       return false;
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *min = wvk_nir_load_meta(b, meta, group, nir_imm_int(b, slot), WVK_META_TEX_MIN_LOD);
+   nir_def *min = wvk_nir_load_meta(b, meta, group, slot, WVK_META_TEX_MIN_LOD);
    if (fetch) {
       const int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
       nir_def *level = lod >= 0 ? tex->src[lod].src.ssa : nir_imm_int(b, 0);
@@ -1947,7 +1972,7 @@ view_min_lod_instr(nir_builder *b, nir_tex_instr *tex, const uint32_t *meta)
 }
 
 bool
-wvk_nir_lower_view_min_lod(nir_shader *nir, const uint32_t *meta_base)
+wvk_nir_lower_view_min_lod(nir_shader *nir, struct wvk_records *records)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
@@ -1964,7 +1989,7 @@ wvk_nir_lower_view_min_lod(nir_shader *nir, const uint32_t *meta_base)
       nir_builder b = nir_builder_create(impl);
       bool changed = false;
       util_dynarray_foreach(&instrs, nir_instr *, i)
-         changed |= view_min_lod_instr(&b, nir_instr_as_tex(*i), meta_base);
+         changed |= view_min_lod_instr(&b, nir_instr_as_tex(*i), records);
       util_dynarray_fini(&instrs);
       progress |= nir_progress(changed, impl, nir_metadata_none);
    }
@@ -1980,7 +2005,7 @@ wvk_nir_lower_view_min_lod(nir_shader *nir, const uint32_t *meta_base)
 static bool
 image_slices_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const uint32_t *meta = data;
+   struct wvk_records *meta = data;
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_sparse_load:
@@ -1996,7 +2021,7 @@ image_slices_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_3D || !deref_binding(intr->src[0], &group, &slot))
       return false;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *slices = wvk_nir_load_meta(b, meta, group, nir_imm_int(b, slot), WVK_META_IMG_SLICES);
+   nir_def *slices = wvk_nir_load_meta(b, meta, group, slot, WVK_META_IMG_SLICES);
    if (intr->intrinsic == nir_intrinsic_image_deref_size) {
       if (intr->def.num_components < 3)
          return false;
@@ -2014,7 +2039,7 @@ image_slices_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-wvk_nir_lower_image_slices(nir_shader *nir, const uint32_t *meta_base)
+wvk_nir_lower_image_slices(nir_shader *nir, struct wvk_records *records)
 {
-   return nir_shader_intrinsics_pass(nir, image_slices_instr, nir_metadata_control_flow, (void *)meta_base);
+   return nir_shader_intrinsics_pass(nir, image_slices_instr, nir_metadata_control_flow, records);
 }

@@ -1079,7 +1079,7 @@ struct wvk_bound_state {
     * changed since; and whose records went with it. */
    uint32_t push_offset;
    uint32_t push_bind_point;
-   const struct wvk_shader *push_shader;
+   const struct wvk_shader *push_shaders[2];
    /* What the draw binding is: the push buffer, or (buffer set) an
     * indirect buffer from a 256-byte boundary. See set_draw_parameters. */
    struct wvk_driver_buffer draw;
@@ -2593,48 +2593,63 @@ get_bind_group(struct wvk_device *dev, struct wvk_bgl *bgl, struct wvk_descripto
    return bg;
 }
 
+/* A shader's records, of the sets bound at `bind_point`, at `out`. */
+static void
+write_records(const struct wvk_bound_state *st, uint32_t bind_point, const struct wvk_shader *shader, uint32_t *out,
+              uint32_t max)
+{
+   for (uint32_t i = 0; i < MIN2(shader->records.count, max); ++i) {
+      const struct wvk_bound_set *bound = &st->sets[bind_point][shader->records.slots[i] >> 10];
+      const uint32_t at = shader->records.slots[i] & 1023;
+      const struct wvk_descriptor_set *set = bound->set;
+      uint32_t *record = out + i * WVK_META_WORDS;
+      if (!set || at >= set->layout->slot_count)
+         continue;
+      wvk_descriptor_set_record(set, at, record);
+      /* Where a dynamic buffer is, as the bind's offset moves it. */
+      const struct wvk_descriptor_slot *ds = &set->layout->slots[at];
+      const struct wvk_descriptor_set_binding_layout *bl = &set->layout->bindings[ds->binding];
+      if (bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+         const uint32_t index = bl->dynamic_index + ds->element;
+         if (index < WVK_MAX_DYNAMIC)
+            record[WVK_META_BUF_BASE] += bound->dynamic_offsets[index];
+      }
+   }
+}
+
 /* The push constants' place in the submit's push data: them, the driver's
- * data, and the records of the sets bound at `bind_point`, as far as the
- * shaders' pipeline layout has them. */
+ * data, and the records the shaders read of the sets bound at
+ * `bind_point`: the draw's fragment shader's, or those of the one shader
+ * of a dispatch, then the vertex shader's (struct wvk_records). */
 static uint32_t
-push_offset(struct wvk_device *dev, struct wvk_replay *replay, uint32_t bind_point)
+push_offset(struct wvk_device *dev, struct wvk_replay *replay, uint32_t bind_point, const struct wvk_shader *first,
+            const struct wvk_shader *vertex)
 {
    struct wvk_bound_state *st = replay->state;
-   const struct wvk_shader *shader = bind_point == WVK_BIND_COMPUTE ? st->cs : st->vs;
-   if (st->push_offset != UINT32_MAX && st->push_bind_point == bind_point && st->push_shader == shader)
+   if (st->push_offset != UINT32_MAX && st->push_bind_point == bind_point && st->push_shaders[0] == first &&
+       st->push_shaders[1] == vertex)
       return st->push_offset;
-   const uint32_t meta_words = shader ? MIN2(shader->meta_words, (WVK_PUSH_WINDOW - WVK_META_OFFSET) / 4) : 0;
-   const uint32_t size = align(WVK_PUSH_DATA_SIZE + meta_words * 4, WVK_PUSH_STRIDE);
+   const uint32_t max = (WVK_PUSH_WINDOW - WVK_META_OFFSET) / (WVK_META_WORDS * 4);
+   const uint32_t first_count = first ? MIN2(first->records.count, max) : 0;
+   const uint32_t vertex_count = vertex ? MIN2(vertex->records.count, max - first_count) : 0;
+   const uint32_t size = align(WVK_PUSH_DATA_SIZE + (first_count + vertex_count) * WVK_META_WORDS * 4, WVK_PUSH_STRIDE);
    const uint32_t offset = replay->push_data.size;
    uint8_t *slot = util_dynarray_grow_bytes(&replay->push_data, 1, size);
    if (!slot)
       return 0;
+   const uint32_t vertex_records = WVK_META_OFFSET / 4 + first_count * WVK_META_WORDS;
+   memcpy(st->push + WVK_DRIVER_RECORDS, &vertex_records, 4);
    memcpy(slot, st->push, WVK_PUSH_DATA_SIZE);
    memset(slot + WVK_PUSH_DATA_SIZE, 0, size - WVK_PUSH_DATA_SIZE);
-   uint32_t *records = (uint32_t *)(slot + WVK_META_OFFSET);
-   for (uint32_t g = 0; shader && g < WVK_MAX_GROUPS; ++g) {
-      const struct wvk_descriptor_set *set = st->sets[bind_point][g].set;
-      const uint32_t end = g + 1 < WVK_MAX_GROUPS ? shader->meta_base[g + 1] : shader->meta_words;
-      if (set && shader->meta_base[g] < meta_words) {
-         const uint32_t words = MIN2(end, meta_words) - shader->meta_base[g];
-         wvk_descriptor_set_meta(set, records + shader->meta_base[g], words);
-         /* Where a dynamic buffer is, as the bind's offset moves it. */
-         const struct wvk_bound_set *bound = &st->sets[bind_point][g];
-         for (uint32_t slot = 0; slot < set->layout->slot_count && (slot + 1) * WVK_META_WORDS <= words; ++slot) {
-            const struct wvk_descriptor_slot *ds = &set->layout->slots[slot];
-            const struct wvk_descriptor_set_binding_layout *bl = &set->layout->bindings[ds->binding];
-            if (bl->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
-                bl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
-               continue;
-            const uint32_t index = bl->dynamic_index + ds->element;
-            if (index < WVK_MAX_DYNAMIC)
-               records[shader->meta_base[g] + slot * WVK_META_WORDS + WVK_META_BUF_BASE] += bound->dynamic_offsets[index];
-         }
-      }
-   }
+   if (first)
+      write_records(st, bind_point, first, (uint32_t *)(slot + WVK_META_OFFSET), first_count);
+   if (vertex)
+      write_records(st, bind_point, vertex, (uint32_t *)slot + vertex_records, vertex_count);
    st->push_offset = offset;
    st->push_bind_point = bind_point;
-   st->push_shader = shader;
+   st->push_shaders[0] = first;
+   st->push_shaders[1] = vertex;
    return offset;
 }
 
@@ -2821,7 +2836,9 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
    }
    uint32_t push_at = 0;
    if (uses_push) {
-      push_at = push_offset(dev, replay, bind_point);
+      /* A graphics stage run as compute is st->vs (dispatch_graphics_groups). */
+      push_at = pass ? push_offset(dev, replay, bind_point, st->fs, st->vs)
+                     : push_offset(dev, replay, bind_point, bind_point == WVK_BIND_COMPUTE ? st->cs : st->vs, NULL);
       if (!reserve_push_buffer(dev, replay, replay->push_data.size + WVK_PUSH_WINDOW))
          return false;
    }

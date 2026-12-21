@@ -486,66 +486,64 @@ wvk_descriptor_set_write_template(struct wvk_device *dev, struct wvk_descriptor_
 }
 
 void
-wvk_descriptor_set_meta(const struct wvk_descriptor_set *set, uint32_t *words, uint32_t max_words)
+wvk_descriptor_set_record(const struct wvk_descriptor_set *set, uint32_t s, uint32_t *record)
 {
    const struct wvk_descriptor_set_layout *layout = set->layout;
-   const uint32_t slots = MIN2(layout->slot_count, max_words / WVK_META_WORDS);
-   memset(words, 0, slots * WVK_META_WORDS * 4);
-   for (uint32_t s = 0; s < slots; ++s) {
-      const struct wvk_descriptor_slot *slot = &layout->slots[s];
-      const struct wvk_descriptor_set_binding_layout *bl = &layout->bindings[slot->binding];
-      const struct wvk_descriptor *d = &set->descriptors[wvk_slot_descriptor_index(bl, slot)];
-      uint32_t *record = words + s * WVK_META_WORDS;
-      switch (descriptor_type(bl, d)) {
-      case VK_DESCRIPTOR_TYPE_SAMPLER:
+   memset(record, 0, WVK_META_WORDS * 4);
+   if (s >= layout->slot_count)
+      return;
+   const struct wvk_descriptor_slot *slot = &layout->slots[s];
+   const struct wvk_descriptor_set_binding_layout *bl = &layout->bindings[slot->binding];
+   const struct wvk_descriptor *d = &set->descriptors[wvk_slot_descriptor_index(bl, slot)];
+   switch (descriptor_type(bl, d)) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+      memcpy(record, d->sampler_meta, sizeof(d->sampler_meta));
+      break;
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      if (slot->sampler) {
          memcpy(record, d->sampler_meta, sizeof(d->sampler_meta));
-         break;
-      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-         if (slot->sampler) {
-            memcpy(record, d->sampler_meta, sizeof(d->sampler_meta));
-         } else {
-            record[WVK_META_TEX_SWIZZLE] = d->swizzle;
-            record[WVK_META_TEX_CHANNELS] = d->channels;
-            memcpy(&record[WVK_META_TEX_MIN_LOD], &d->min_lod, 4);
-            record[WVK_META_TEX_SLICE] = d->slices & 0xffff;
-         }
-         break;
-      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      } else {
          record[WVK_META_TEX_SWIZZLE] = d->swizzle;
          record[WVK_META_TEX_CHANNELS] = d->channels;
          memcpy(&record[WVK_META_TEX_MIN_LOD], &d->min_lod, 4);
          record[WVK_META_TEX_SLICE] = d->slices & 0xffff;
-         break;
-      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-         if (d->atomic_image)
-            memcpy(record, d->atomic_meta, sizeof(d->atomic_meta));
-         record[WVK_META_IMG_CHANNELS] = d->channels;
-         record[WVK_META_IMG_SLICES] = d->slices;
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-         record[WVK_META_BUF_RANGE] = d->buffer ? (uint32_t)MIN2(d->size, UINT32_MAX) : 0;
-         record[WVK_META_BUF_BASE] = d->buffer ? (uint32_t)d->offset : 0;
-         break;
-      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
-         record[WVK_META_BUF_RANGE] = d->buffer ? (uint32_t)MIN2(d->size, UINT32_MAX) : 0;
-         record[WVK_META_BUF_BASE] = d->buffer ? (uint32_t)d->offset : 0;
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-         /* A format shaders cannot decode, or no view: nothing in it. */
-         if (d->buffer && wvk_texel_buffer_format(d->texel_format, record)) {
-            record[WVK_META_TEXEL_COUNT] = d->texel_elements;
-            record[WVK_META_TEXEL_START] = d->texel_start;
-            record[WVK_META_BUF_BASE] = (uint32_t)d->offset;
-         }
-         break;
-      default:
-         break;
       }
+      break;
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      record[WVK_META_TEX_SWIZZLE] = d->swizzle;
+      record[WVK_META_TEX_CHANNELS] = d->channels;
+      memcpy(&record[WVK_META_TEX_MIN_LOD], &d->min_lod, 4);
+      record[WVK_META_TEX_SLICE] = d->slices & 0xffff;
+      break;
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      if (d->atomic_image)
+         memcpy(record, d->atomic_meta, sizeof(d->atomic_meta));
+      record[WVK_META_IMG_CHANNELS] = d->channels;
+      record[WVK_META_IMG_SLICES] = d->slices;
+      break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      record[WVK_META_BUF_RANGE] = d->buffer ? (uint32_t)MIN2(d->size, UINT32_MAX) : 0;
+      record[WVK_META_BUF_BASE] = d->buffer ? (uint32_t)d->offset : 0;
+      break;
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      record[WVK_META_BUF_RANGE] = d->buffer ? (uint32_t)MIN2(d->size, UINT32_MAX) : 0;
+      record[WVK_META_BUF_BASE] = d->buffer ? (uint32_t)d->offset : 0;
+      break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      /* A format shaders cannot decode, or no view: nothing in it. */
+      if (d->buffer && wvk_texel_buffer_format(d->texel_format, record)) {
+         record[WVK_META_TEXEL_COUNT] = d->texel_elements;
+         record[WVK_META_TEXEL_START] = d->texel_start;
+         record[WVK_META_BUF_BASE] = (uint32_t)d->offset;
+      }
+      break;
+   default:
+      break;
    }
 }
 

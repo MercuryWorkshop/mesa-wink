@@ -12,10 +12,24 @@
 
 struct nir_builder;
 
+/* The descriptors whose records a shader reads, set << 10 | slot, in the
+ * order the push binding has them: only those, as sets may be far bigger
+ * than what a shader uses of them. After those of the draw's fragment
+ * shader for one that runs as a vertex shader, from where the driver's
+ * data says (WVK_DRIVER_RECORDS). */
+struct wvk_records {
+   uint16_t *slots;
+   uint32_t count, capacity;
+   bool vertex;
+};
+
+/* Where among them the record of binding `slot` of `group` is, in words. */
+uint32_t wvk_records_place(struct wvk_records *records, uint32_t group, uint32_t slot);
+
 /* Word `word` of the record of binding `slot` of `group` (see
  * wvk_descriptor_set_layout.h, WVK_META_OFFSET); `meta` is where each
  * group's records start, in words. */
-nir_def *wvk_nir_load_meta(struct nir_builder *b, const uint32_t *meta, uint32_t group, nir_def *slot,
+nir_def *wvk_nir_load_meta(struct nir_builder *b, struct wvk_records *records, uint32_t group, uint32_t slot,
                            uint32_t word);
 
 /* Cooperative matrices as arrays of the one invocation that is a subgroup
@@ -58,29 +72,29 @@ bool wvk_nir_lower_fragment_shading_rate(nir_shader *nir, const struct wvk_fsr_o
 bool wvk_nir_lower_atomic64(nir_shader *nir);
 
 /* Texel buffers as storage buffers, their format as their records say. */
-bool wvk_nir_lower_texel_buffers(nir_shader *nir, const uint32_t *meta_base);
+bool wvk_nir_lower_texel_buffers(nir_shader *nir, struct wvk_records *records);
 
 /* Views' swizzles, as their records say. */
-bool wvk_nir_lower_view_swizzles(nir_shader *nir, const uint32_t *meta_base);
+bool wvk_nir_lower_view_swizzles(nir_shader *nir, struct wvk_records *records);
 
 /* What WebGPU's samplers cannot do, as samplers' records say: border
  * colours, mirroring once, LOD bias, unnormalized coordinates, and
  * sampling integer textures at all. */
-bool wvk_nir_lower_samplers(nir_shader *nir, const uint32_t *meta_base, bool reductions);
+bool wvk_nir_lower_samplers(nir_shader *nir, struct wvk_records *records, bool reductions);
 
 /* Image accesses bounded by their views (robustImageAccess2), and null
  * views reading and querying zero (nullDescriptor), as records say. */
-bool wvk_nir_lower_robust_images(nir_shader *nir, const uint32_t *meta_base, bool bounds, bool null);
+bool wvk_nir_lower_robust_images(nir_shader *nir, struct wvk_records *records, bool bounds, bool null);
 /* A view's minimum LOD, where the device has them (VK_EXT_image_view_min_lod):
  * before the samplers' lowering. */
-bool wvk_nir_lower_view_min_lod(nir_shader *nir, const uint32_t *meta_base);
+bool wvk_nir_lower_view_min_lod(nir_shader *nir, struct wvk_records *records);
 /* The slices of 3D images storage views have (VK_EXT_image_sliced_view_of_3d,
  * and 2D views of 3D images): after the robust images' bounds. */
-bool wvk_nir_lower_image_slices(nir_shader *nir, const uint32_t *meta_base);
+bool wvk_nir_lower_image_slices(nir_shader *nir, struct wvk_records *records);
 
 /* Storage images shaders do atomics on, as their image's buffer of
  * texels (wvk_image.h), where their records say. */
-bool wvk_nir_lower_image_atomics(nir_shader *nir, const uint32_t *meta_base);
+bool wvk_nir_lower_image_atomics(nir_shader *nir, struct wvk_records *records);
 
 /* Subgroups of one invocation (wvk_nir_subgroups.c). */
 bool wvk_nir_lower_subgroups(nir_shader *nir);

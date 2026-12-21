@@ -5,6 +5,7 @@
 #ifndef WVK_SHADER_H
 #define WVK_SHADER_H
 
+#include "wvk_nir.h"
 #include "wvk_private.h"
 
 #include "wvk_descriptor_set_layout.h"
@@ -48,7 +49,7 @@ struct wvk_shader_binding {
 #define WVK_MAX_XFB_OUTPUTS 64
 
 /* Of the serialized shaders, for the pipeline cache. */
-#define WVK_SHADER_BINARY_VERSION 43
+#define WVK_SHADER_BINARY_VERSION 44
 
 /* A generic varying as the WGSL between the stages has it, by location:
  * how it is interpolated and what it is of, or 0 for none. WebGPU wants a
@@ -219,10 +220,6 @@ struct wvk_shader_key {
    uint8_t merge_count;
    uint8_t merge_slot[WVK_MAX_MERGES];
    uint16_t merge_binding[WVK_MAX_MERGES];
-   /* Where each set's descriptor records are, and how many words there
-    * are of them: of the layouts of both stages, which a library of
-    * independent sets has only its own sets in. */
-   uint32_t meta_base[4], meta_words;
    /* Fragment: the logic op, VkLogicOp + 1 (0: none), and the format of
     * each colour attachment it applies to (0: none), whose integer
     * representation it is done on. */
@@ -396,10 +393,8 @@ struct wvk_shader {
     * says itself, for alpha to one, or with its own sample mask: WebGPU's
     * alpha to coverage is off for it. */
    bool covers_by_alpha;
-   /* Where each set's records start among the records in the push
-    * binding, in words, and how many there are: the pipeline layout's. */
-   uint32_t meta_base[4];
-   uint32_t meta_words;
+   /* The descriptors whose records it reads. */
+   struct wvk_records records;
    /* Vertex: the Vulkan vertex bindings whose attributes the shader reads
     * itself, at WVK_DRIVER_SLOT_VERTEX + i. */
    uint8_t pulled_bindings[WVK_MAX_PULLED_BINDINGS];
@@ -417,9 +412,6 @@ struct wvk_shader {
     * reads as signed or unsigned integers. */
    uint32_t attribs_read;
    uint32_t attribs_sint, attribs_uint;
-   /* The words of records of each set in its own layout, -1 for a set the
-    * layout does not have. */
-   int32_t set_words[4];
    /* Fragment: shades per sample, as its pipeline said; writes its own
     * sample mask; places sample positions for a number of samples; writes
     * depth, before it was dropped. */

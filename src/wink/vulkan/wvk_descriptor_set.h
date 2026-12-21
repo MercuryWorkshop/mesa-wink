@@ -134,8 +134,7 @@ void wvk_descriptor_set_write_template(struct wvk_device *dev, struct wvk_descri
 /* Drop the bind groups made from the set: it changed. */
 void wvk_descriptor_set_invalidate(struct wvk_descriptor_set *set);
 
-/* The set's records, WVK_META_WORDS for each of its WebGPU bindings, as
- * many as `max_words` has room for. */
-void wvk_descriptor_set_meta(const struct wvk_descriptor_set *set, uint32_t *words, uint32_t max_words);
+/* The record of WebGPU binding `slot` of the set, WVK_META_WORDS. */
+void wvk_descriptor_set_record(const struct wvk_descriptor_set *set, uint32_t slot, uint32_t *record);
 
 #endif

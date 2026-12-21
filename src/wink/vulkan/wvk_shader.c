@@ -3995,6 +3995,118 @@ ref_var(const struct element_ref *r, uint32_t element, bool sampler)
    return sampler && r->s->sampler ? r->s->sampler[element] : r->s->texture[element];
 }
 
+/* The values an index can have, where they can be told: constants, those
+ * of an array of them a variable index reads -- which is how a shader that
+ * knows its descriptors in an array of thousands names them -- and choices
+ * and sums of such. */
+#define MAX_INDEX_VALUES 64
+
+struct index_values {
+   uint32_t count;
+   uint32_t values[MAX_INDEX_VALUES];
+};
+
+static bool
+add_index_value(struct index_values *v, uint32_t value)
+{
+   for (uint32_t i = 0; i < v->count; ++i) {
+      if (v->values[i] == value)
+         return true;
+   }
+   if (v->count == MAX_INDEX_VALUES)
+      return false;
+   v->values[v->count++] = value;
+   return true;
+}
+
+static bool gather_index_values(nir_scalar s, struct index_values *v, unsigned depth);
+
+/* What a variable of the function's holds at any of its elements: every
+ * store to it, if nothing but loads and stores uses it. */
+static bool
+gather_stored_values(nir_deref_instr *load, unsigned component, struct index_values *v, unsigned depth)
+{
+   nir_variable *var = nir_deref_instr_get_variable(load);
+   if (!var || var->data.mode != nir_var_function_temp || var->constant_initializer ||
+       !glsl_type_is_vector_or_scalar(load->type))
+      return false;
+   nir_foreach_block(block, nir_cf_node_get_function(&load->instr.block->cf_node)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (nir_deref_instr_get_variable(d) != var)
+               continue;
+            nir_foreach_use_including_if(use, &d->def) {
+               if (nir_src_is_if(use))
+                  return false;
+               nir_instr *user = nir_src_use_instr(use);
+               if (user->type == nir_instr_type_deref)
+                  continue;
+               if (user->type != nir_instr_type_intrinsic)
+                  return false;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(user);
+               if (intr->intrinsic != nir_intrinsic_load_deref &&
+                   !(intr->intrinsic == nir_intrinsic_store_deref && use == &intr->src[0]))
+                  return false;
+            }
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_deref ||
+                nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0])) != var ||
+                !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(component)))
+               continue;
+            if (nir_src_as_deref(intr->src[0])->type != load->type ||
+                !gather_index_values(nir_get_scalar(intr->src[1].ssa, component), v, depth))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+gather_index_values(nir_scalar s, struct index_values *v, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return add_index_value(v, (uint32_t)nir_scalar_as_uint(s));
+   if (nir_def_instr(s.def)->type == nir_instr_type_undef)
+      return true;
+   if (!depth--)
+      return false;
+   if (nir_scalar_is_intrinsic(s) && nir_scalar_intrinsic_op(s) == nir_intrinsic_load_deref)
+      return gather_stored_values(nir_src_as_deref(nir_def_as_intrinsic(s.def)->src[0]), s.comp, v, depth);
+   if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(nir_def_instr(s.def))) {
+         if (!gather_index_values(nir_get_scalar(src->src.ssa, s.comp), v, depth))
+            return false;
+      }
+      return true;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_bcsel)
+      return gather_index_values(nir_scalar_chase_alu_src(s, 1), v, depth) &&
+             gather_index_values(nir_scalar_chase_alu_src(s, 2), v, depth);
+   if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_ishl)
+      return false;
+   struct index_values x = { 0 }, y = { 0 };
+   if (!gather_index_values(nir_scalar_chase_alu_src(s, 0), &x, depth) ||
+       !gather_index_values(nir_scalar_chase_alu_src(s, 1), &y, depth))
+      return false;
+   for (uint32_t i = 0; i < x.count; ++i) {
+      for (uint32_t j = 0; j < y.count; ++j) {
+         const uint32_t value = op == nir_op_iadd   ? x.values[i] + y.values[j]
+                                : op == nir_op_imul ? x.values[i] * y.values[j]
+                                                    : x.values[i] << (y.values[j] & 31);
+         if (!add_index_value(v, value))
+            return false;
+      }
+   }
+   return true;
+}
+
 /* How many elements a dynamic index chooses among, from the constant
  * part on. */
 static uint32_t
@@ -4002,6 +4114,9 @@ ref_choices(const struct element_ref *r)
 {
    return r->index ? r->s->count - r->base : 1;
 }
+
+/* The most instructions one on dynamically indexed arrays is made. */
+#define MAX_DYNAMIC_CHOICES 4096
 
 /* An instruction on dynamically indexed arrays of resources: one on each
  * element they can be, and what the index says of their results. Reads
@@ -4017,7 +4132,7 @@ instr_src(nir_instr *instr, unsigned index)
    return &nir_instr_as_intrinsic(instr)->src[index];
 }
 
-static void
+static bool
 rewrite_dynamic(nir_builder *b, nir_instr *instr, const unsigned *srcs, const bool *samplers,
                 struct element_ref *refs, unsigned count, bool writes)
 {
@@ -4041,12 +4156,33 @@ rewrite_dynamic(nir_builder *b, nir_instr *instr, const unsigned *srcs, const bo
       }
       which[i] = k;
    }
+   /* Only the elements an index can be, where that can be told. */
+   struct index_values known[2] = { 0 };
+   bool is_known[2] = { false, false };
+   for (unsigned k = 0; k < n_indices; ++k) {
+      if (gather_index_values(nir_get_scalar(indices[k], 0), &known[k], 8) && known[k].count) {
+         /* Those past the end are the last, as every index there is. */
+         uint32_t inside = 0;
+         for (uint32_t i = 0; i < known[k].count; ++i) {
+            if (known[k].values[i] < choices[k])
+               known[k].values[inside++] = known[k].values[i];
+         }
+         is_known[k] = inside > 0;
+         if (is_known[k])
+            choices[k] = inside;
+      }
+   }
+   if ((uint64_t)choices[0] * choices[1] > MAX_DYNAMIC_CHOICES) {
+      mesa_loge("a %s shader indexes %u and %u descriptors by what is only known as it runs, which WebGPU cannot bind",
+                _mesa_shader_stage_to_string(b->shader->info.stage), choices[0], choices[1]);
+      return false;
+   }
    b->cursor = nir_before_instr(instr);
    nir_def *def = nir_instr_def(instr);
    nir_def *result = NULL;
    for (uint32_t c0 = 0; c0 < choices[0]; ++c0) {
       for (uint32_t c1 = 0; c1 < choices[1]; ++c1) {
-         const uint32_t picked[2] = { c0, c1 };
+         const uint32_t picked[2] = { is_known[0] ? known[0].values[c0] : c0, is_known[1] ? known[1].values[c1] : c1 };
          nir_def *cond = nir_imm_true(b);
          for (unsigned k = 0; k < n_indices; ++k)
             cond = nir_iand(b, cond, nir_ieq_imm(b, indices[k], picked[k]));
@@ -4077,6 +4213,7 @@ rewrite_dynamic(nir_builder *b, nir_instr *instr, const unsigned *srcs, const bo
    if (def)
       nir_def_rewrite_uses(def, result);
    nir_instr_remove(instr);
+   return true;
 }
 
 /* An access to a cube image as one to the 2D array of its faces, which
@@ -4397,7 +4534,7 @@ flat_query(nir_builder *b, nir_def *def, unsigned n)
 }
 
 struct flat_views_state {
-   const uint32_t *meta;
+   struct wvk_records *meta;
    struct set *deep;
 };
 
@@ -4457,7 +4594,7 @@ flat_view_instr(nir_builder *b, nir_instr *instr, void *data)
    if (coord_idx < 0)
       return true;
    nir_def *coord = tex->src[coord_idx].src.ssa;
-   nir_def *slice = wvk_nir_load_meta(b, s->meta, var->data.descriptor_set, nir_imm_int(b, var->data.binding),
+   nir_def *slice = wvk_nir_load_meta(b, s->meta, var->data.descriptor_set, var->data.binding,
                                       WVK_META_TEX_SLICE);
    nir_def *z;
    if (tex->op == nir_texop_txf) {
@@ -4505,7 +4642,7 @@ static void
 flat_views(nir_shader *nir, struct wvk_shader *shader, uint8_t views_3d)
 {
    shader->flat_view_count = 0;
-   struct flat_views_state s = { .meta = shader->meta_base, .deep = _mesa_pointer_set_create(NULL) };
+   struct flat_views_state s = { .meta = &shader->records, .deep = _mesa_pointer_set_create(NULL) };
    nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_image) {
       const struct glsl_type *type = var->type;
       if (glsl_type_is_array(type) || !(glsl_type_is_texture(type) || glsl_type_is_image(type)) ||
@@ -4568,7 +4705,10 @@ rewrite_resource_instr(nir_builder *b, nir_instr *instr, void *data)
       if (!count)
          return false;
       if (dynamic) {
-         rewrite_dynamic(b, instr, srcs, samplers, refs, count, false);
+         if (!rewrite_dynamic(b, instr, srcs, samplers, refs, count, false)) {
+            state->failed = true;
+            return false;
+         }
          return true;
       }
       b->cursor = nir_before_instr(instr);
@@ -4599,7 +4739,10 @@ rewrite_resource_instr(nir_builder *b, nir_instr *instr, void *data)
          const bool writes = intr->intrinsic == nir_intrinsic_image_deref_store ||
                              intr->intrinsic == nir_intrinsic_image_deref_atomic ||
                              intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
-         rewrite_dynamic(b, instr, &src, &sampler, &ref, 1, writes);
+         if (!rewrite_dynamic(b, instr, &src, &sampler, &ref, 1, writes)) {
+            state->failed = true;
+            return false;
+         }
          return true;
       }
       b->cursor = nir_before_instr(instr);
@@ -5031,7 +5174,7 @@ struct word_buffers {
    bool untraced;
    /* Bounds checked against each descriptor's range (its record's
     * WVK_META_BUF_RANGE): robustBufferAccess2, or null descriptors. */
-   const uint32_t *meta;
+   struct wvk_records *meta;
    bool robust_ubo, robust_ssbo;
    /* The shader's key: which buffers are merged (merge_binding). */
    const struct wvk_shader_key *key;
@@ -5137,6 +5280,17 @@ static nir_def *lower_word_atomic(nir_builder *b, nir_variable *var, nir_intrins
 
 /* The access, on the words of buffer (set, binding): its value, or NULL
  * for a store. */
+/* Which word of the push binding, `push`, word `word` of a descriptor's
+ * record is, as wvk_nir_load_meta has it. */
+static nir_def *
+record_word(nir_builder *b, struct word_buffers *wb, nir_variable *push, uint32_t set, uint32_t binding, uint32_t word)
+{
+   const uint32_t place = wvk_records_place(wb->meta, set, binding) + word;
+   if (wb->meta->vertex)
+      return nir_iadd_imm(b, load_word(b, push, false, nir_imm_int(b, WVK_DRIVER_RECORDS / 4)), place);
+   return nir_imm_int(b, WVK_META_OFFSET / 4 + place);
+}
+
 static nir_def *
 lower_word_access(nir_builder *b, struct word_buffers *wb, nir_intrinsic_instr *intr, bool ubo, uint32_t set,
                   uint32_t binding)
@@ -5153,8 +5307,8 @@ lower_word_access(nir_builder *b, struct word_buffers *wb, nir_intrinsic_instr *
    nir_def *base_word = NULL;
    if (merged >= 0) {
       nir_variable *push = word_var(b->shader, wb, false, WVK_DRIVER_GROUP, WVK_DRIVER_SLOT_PUSH);
-      const uint32_t at = WVK_META_OFFSET / 4 + wb->meta[MIN2(set, 3)] + binding * WVK_META_WORDS + WVK_META_BUF_BASE;
-      base_word = nir_ushr_imm(b, load_word(b, push, false, nir_imm_int(b, at)), 2);
+      base_word = nir_ushr_imm(b, load_word(b, push, false, record_word(b, wb, push, set, binding, WVK_META_BUF_BASE)),
+                               2);
    }
    /* The descriptor's range, where accesses are bounded by it: loads past
     * it are zero, and stores and atomics none. The size of a merged one is
@@ -5167,8 +5321,7 @@ lower_word_access(nir_builder *b, struct word_buffers *wb, nir_intrinsic_instr *
       /* From the push binding's words: this pass makes the words of any
        * load it could make of it. */
       nir_variable *push = word_var(b->shader, wb, false, WVK_DRIVER_GROUP, WVK_DRIVER_SLOT_PUSH);
-      const uint32_t at = WVK_META_OFFSET / 4 + wb->meta[MIN2(set, 3)] + binding * WVK_META_WORDS + WVK_META_BUF_RANGE;
-      range = load_word(b, push, false, nir_imm_int(b, at));
+      range = load_word(b, push, false, record_word(b, wb, push, set, binding, WVK_META_BUF_RANGE));
    }
    if (intr->intrinsic == nir_intrinsic_get_ssbo_size) {
       if (range)
@@ -5918,7 +6071,7 @@ lower_buffers_to_words(nir_shader *nir, const struct vk_shader_compile_info *inf
       .info = info,
       .key = &shader->key,
       .ubo_sizes = _mesa_pointer_hash_table_create(mem_ctx),
-      .meta = shader->meta_base,
+      .meta = &shader->records,
       .robust_ubo = rs && (rs->uniform_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2 ||
                            rs->null_uniform_buffer_descriptor),
       .robust_ssbo = rs && (rs->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2 ||
@@ -7001,6 +7154,7 @@ wvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       free(shader->wgsl[i]);
    }
    free(shader->bindings);
+   free(shader->records.slots);
    vk_shader_free(vk_dev, pAllocator, vk_shader);
 }
 
@@ -7500,6 +7654,7 @@ shades_at_1x1(nir_shader *nir)
    return false;
 }
 
+
 static VkResult
 compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
             const struct vk_graphics_pipeline_state *pipeline_state, const struct wvk_shader_key *records,
@@ -7524,35 +7679,12 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
       .info = info,
       .split = _mesa_pointer_hash_table_create(mem_ctx),
    };
-   /* The records of the pipeline layout's sets, set after set; or where
-    * a draw has them, of both its stages' layouts. */
-   uint32_t meta_words = 0;
-   for (uint32_t g = 0; g < 4; ++g) {
-      shader->meta_base[g] = meta_words;
-      shader->set_words[g] = -1;
-      if (g < info->set_layout_count && info->set_layouts[g]) {
-         const struct wvk_descriptor_set_layout *layout =
-            container_of(info->set_layouts[g], struct wvk_descriptor_set_layout, vk);
-         shader->set_words[g] = layout->slot_count * WVK_META_WORDS;
-         meta_words += layout->slot_count * WVK_META_WORDS;
-      }
-   }
-   shader->meta_words = meta_words;
-   if (records) {
-      memcpy(shader->meta_base, records->meta_base, sizeof(shader->meta_base));
-      shader->meta_words = meta_words = records->meta_words;
-   }
-   memcpy(shader->key.meta_base, shader->meta_base, sizeof(shader->meta_base));
-   shader->key.meta_words = shader->meta_words;
    /* Buffers merged into their WGPUBuffers' bindings (lower_word_access). */
    if (records) {
       shader->key.merge_count = records->merge_count;
       memcpy(shader->key.merge_slot, records->merge_slot, sizeof(shader->key.merge_slot));
       memcpy(shader->key.merge_binding, records->merge_binding, sizeof(shader->key.merge_binding));
    }
-   if (WVK_META_OFFSET + meta_words * 4 > WVK_PUSH_WINDOW)
-      mesa_logw_once("a pipeline layout of more descriptors than their records have room for");
-
    /* Where a geometry or mesh shader records gl_PrimitiveShadingRateEXT,
     * as its variants place it (place_primitive_shading_rate): of its
     * outputs as they are. */
@@ -7957,6 +8089,10 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_workgroup_instr, nir_metadata_control_flow, NULL);
    split_resource_vars(nir, &state);
    split_buffer_vars(nir, &state);
+   /* Whether it is the draw's vertex shader, and not one run as compute. */
+   shader->records.vertex = nir->info.stage != MESA_SHADER_FRAGMENT && nir->info.stage != MESA_SHADER_COMPUTE &&
+                            !shader->key.runs && shader->key.geometry != 1 && shader->key.tess != 1 &&
+                            shader->key.mesh != 1 && !shader->key.task;
    /* Writes by a dynamic index are ladders of ifs. */
    NIR_PASS(_, nir, nir_shader_instructions_pass, rewrite_resource_instr, nir_metadata_none, &state);
    if (dev->vk.enabled_features.nonSeamlessCubeMap) {
@@ -7997,15 +8133,15 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
    /* Out of bounds, and of null views: a texel replaced before the
     * swizzle takes it apart, as a fetched one is. */
    const struct vk_pipeline_robustness_state *robustness = info->robustness;
-   NIR_PASS(_, nir, wvk_nir_lower_robust_images, shader->meta_base,
+   NIR_PASS(_, nir, wvk_nir_lower_robust_images, &shader->records,
             robustness && robustness->images == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2,
             dev->vk.enabled_features.nullDescriptor);
    if (dev->vk.enabled_features.imageSlicedViewOf3D || dev->vk.enabled_features.image2DViewOf3D)
-      NIR_PASS(_, nir, wvk_nir_lower_image_slices, shader->meta_base);
+      NIR_PASS(_, nir, wvk_nir_lower_image_slices, &shader->records);
    /* Swizzles first: a gather's is a gather of another component, which
     * then samples as its own; and the border replaces a texel before the
     * swizzle takes it apart. */
-   NIR_PASS(_, nir, wvk_nir_lower_view_swizzles, shader->meta_base);
+   NIR_PASS(_, nir, wvk_nir_lower_view_swizzles, &shader->records);
    /* Projection divided out first: the samplers' lowering takes the
     * coordinates as they are. And a gather at offsets WGSL has none of --
     * four, or one not constant -- is gathers each at one, or at the
@@ -8020,14 +8156,14 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
    };
    NIR_PASS(_, nir, nir_lower_tex, &offsets);
    if (min_lods)
-      NIR_PASS(_, nir, wvk_nir_lower_view_min_lod, shader->meta_base);
-   NIR_PASS(_, nir, wvk_nir_lower_samplers, shader->meta_base, reductions);
+      NIR_PASS(_, nir, wvk_nir_lower_view_min_lod, &shader->records);
+   NIR_PASS(_, nir, wvk_nir_lower_samplers, &shader->records, reductions);
    NIR_PASS(_, nir, lower_1d_images);
    NIR_PASS(_, nir, lower_ms_arrays);
    NIR_PASS(_, nir, pad_io_vectors, shader->key.fetch_format);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, demote_to_terminate_instr, nir_metadata_all, NULL);
-   NIR_PASS(_, nir, wvk_nir_lower_image_atomics, shader->meta_base);
-   NIR_PASS(_, nir, wvk_nir_lower_texel_buffers, shader->meta_base);
+   NIR_PASS(_, nir, wvk_nir_lower_image_atomics, &shader->records);
+   NIR_PASS(_, nir, wvk_nir_lower_texel_buffers, &shader->records);
    lower_buffers_to_words(nir, info, pipeline_state, shader, mem_ctx);
    /* A vertex, geometry or tessellation shader run as compute is compute's
     * from here. */
@@ -8191,20 +8327,6 @@ geometry_shell(struct wvk_device *dev, struct vk_shader_compile_info *info, cons
    }
    shader->id = p_atomic_inc_return(&dev->next_shader_id);
    shader_id_live(dev, shader->id, 1);
-   uint32_t meta_words = 0;
-   for (uint32_t g = 0; g < 4; ++g) {
-      shader->meta_base[g] = meta_words;
-      shader->set_words[g] = -1;
-      if (g < info->set_layout_count && info->set_layouts[g]) {
-         const struct wvk_descriptor_set_layout *layout =
-            container_of(info->set_layouts[g], struct wvk_descriptor_set_layout, vk);
-         shader->set_words[g] = layout->slot_count * WVK_META_WORDS;
-         meta_words += layout->slot_count * WVK_META_WORDS;
-      }
-   }
-   shader->meta_words = meta_words;
-   memcpy(shader->key.meta_base, shader->meta_base, sizeof(shader->meta_base));
-   shader->key.meta_words = meta_words;
    /* gl_PrimitiveShadingRateEXT where its variants record it, which the
     * sizes of its records below are of too. */
    if (nir->info.stage == MESA_SHADER_GEOMETRY || nir->info.stage == MESA_SHADER_MESH) {
@@ -8664,11 +8786,6 @@ wvk_shader_geometry_variant(struct wvk_device *dev, struct wvk_shader *gs, unsig
       return NULL;
    struct wvk_shader_key key;
    memset(&key, 0, sizeof(key));
-   for (uint32_t g = 0; g < 4; ++g) {
-      key.meta_base[g] = key.meta_words;
-      const int32_t words = MAX2(gs->set_words[g], other ? other->set_words[g] : -1);
-      key.meta_words += MAX2(words, 0);
-   }
    key.geometry = kind;
    if (kind == 1) {
       key.vs_vars = vs_vars;
@@ -8714,11 +8831,6 @@ wvk_shader_tess_variant(struct wvk_device *dev, struct wvk_shader *shader, unsig
       return NULL;
    struct wvk_shader_key key;
    memset(&key, 0, sizeof(key));
-   for (uint32_t g = 0; g < 4; ++g) {
-      key.meta_base[g] = key.meta_words;
-      const int32_t words = MAX2(shader->set_words[g], other ? other->set_words[g] : -1);
-      key.meta_words += MAX2(words, 0);
-   }
    key.tess = kind;
    if (kind == 1) {
       key.vs_vars = vs_vars;
@@ -8750,11 +8862,6 @@ wvk_shader_mesh_variant(struct wvk_device *dev, struct wvk_shader *shader, unsig
    /* The descriptors bound, as a draw's shaders' variants have them. */
    if (views)
       key_image_formats(shader, views, &key);
-   for (uint32_t g = 0; g < 4; ++g) {
-      key.meta_base[g] = key.meta_words;
-      const int32_t words = MAX2(shader->set_words[g], other ? other->set_words[g] : -1);
-      key.meta_words += MAX2(words, 0);
-   }
    if (shader->vk.stage == MESA_SHADER_TASK) {
       key.task = 1;
       key.stats = (stats & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) != 0;
@@ -8842,14 +8949,6 @@ wvk_shader_draw_variant(struct wvk_device *dev, struct wvk_shader *shader, const
    struct wvk_shader_key key;
    memset(&key, 0, sizeof(key));
    const bool images = key_image_formats(shader, views, &key);
-   /* The records: every set either stage's layout has, in order. */
-   for (uint32_t g = 0; g < 4; ++g) {
-      key.meta_base[g] = key.meta_words;
-      const int32_t words = MAX2(shader->set_words[g], other ? other->set_words[g] : -1);
-      key.meta_words += MAX2(words, 0);
-   }
-   const bool records = !memcmp(key.meta_base, shader->key.meta_base, sizeof(key.meta_base)) &&
-                        key.meta_words == shader->key.meta_words;
    struct vk_vertex_input_state vi;
    if (shader->vk.stage == MESA_SHADER_VERTEX) {
       /* The strides the draw has, which may be dynamic. */
@@ -8885,7 +8984,7 @@ wvk_shader_draw_variant(struct wvk_device *dev, struct wvk_shader *shader, const
          key.point_coord = other ? other->key.point_coord : 0;
       }
       key.pulled = pull_key(shader, &vi, points);
-      if (records && images && key.pulled == shader->key.pulled && !points && !shader->key.points &&
+      if (images && key.pulled == shader->key.pulled && !points && !shader->key.points &&
           !key.clip_varying && !key.fsr_varying && varyings_match(shader, other))
          return shader;
       if (other)
@@ -9244,14 +9343,12 @@ variant_for(struct wvk_device *dev, struct wvk_shader *shader, const struct wvk_
       /* A variant that failed is kept as none, not tried at every draw. */
       if (getenv("WINK_VK_VARIANT_LOG")) {
          const struct wvk_shader_key *own = &shader->key;
-         log_dbg("%s shader %" PRIu64 " variant:%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+         log_dbg("%s shader %" PRIu64 " variant:%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                  _mesa_shader_stage_to_string(shader->vk.stage), shader->id,
                  key.pulled != own->pulled ? " vertex input" : "",
                  memcmp(key.fs_inputs, own->fs_inputs, sizeof(key.fs_inputs)) ? " varyings" : "",
                  key.alpha_to_one != own->alpha_to_one || key.by_alpha != own->by_alpha ? " alpha" : "",
                  key.samples != own->samples ? " samples" : "",
-                 memcmp(key.meta_base, own->meta_base, sizeof(key.meta_base)) || key.meta_words != own->meta_words
-                    ? " records" : "",
                  key.no_depth != own->no_depth ? " depth" : "",
                  key.logic_op != own->logic_op || memcmp(key.logic_format, own->logic_format, sizeof(key.logic_format))
                     ? " logic op" : "",
@@ -9382,8 +9479,9 @@ wvk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader
    blob_write_uint8(blob, shader->writes_layer);
    blob_write_uint8(blob, shader->writes_viewport);
    blob_write_uint8(blob, shader->covers_by_alpha);
-   blob_write_bytes(blob, shader->meta_base, sizeof(shader->meta_base));
-   blob_write_uint32(blob, shader->meta_words);
+   blob_write_uint32(blob, shader->records.count);
+   blob_write_bytes(blob, shader->records.slots, shader->records.count * sizeof(*shader->records.slots));
+   blob_write_uint8(blob, shader->records.vertex);
    blob_write_uint8(blob, shader->pulled_count);
    blob_write_bytes(blob, shader->pulled_bindings, sizeof(shader->pulled_bindings));
    blob_write_bytes(blob, shader->workgroup_size, sizeof(shader->workgroup_size));
@@ -9392,7 +9490,6 @@ wvk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader
    blob_write_uint32(blob, shader->attribs_read);
    blob_write_uint32(blob, shader->attribs_sint);
    blob_write_uint32(blob, shader->attribs_uint);
-   blob_write_bytes(blob, shader->set_words, sizeof(shader->set_words));
    blob_write_uint8(blob, shader->per_sample);
    blob_write_uint8(blob, shader->own_mask);
    blob_write_uint8(blob, shader->uses_samples);
@@ -9480,9 +9577,9 @@ wvk_shader_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint3
    const bool writes_layer = blob_read_uint8(blob);
    const bool writes_viewport = blob_read_uint8(blob);
    const bool covers_by_alpha = blob_read_uint8(blob);
-   uint32_t meta_base[4];
-   blob_copy_bytes(blob, meta_base, sizeof(meta_base));
-   const uint32_t meta_words = blob_read_uint32(blob);
+   const uint32_t record_count = blob_read_uint32(blob);
+   const uint16_t *record_slots = blob_read_bytes(blob, (size_t)record_count * sizeof(uint16_t));
+   const bool records_vertex = blob_read_uint8(blob);
    const uint8_t pulled_count = blob_read_uint8(blob);
    uint8_t pulled_bindings[WVK_MAX_PULLED_BINDINGS];
    blob_copy_bytes(blob, pulled_bindings, sizeof(pulled_bindings));
@@ -9495,8 +9592,6 @@ wvk_shader_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint3
    const uint32_t attribs_read = blob_read_uint32(blob);
    const uint32_t attribs_sint = blob_read_uint32(blob);
    const uint32_t attribs_uint = blob_read_uint32(blob);
-   int32_t set_words[4];
-   blob_copy_bytes(blob, set_words, sizeof(set_words));
    const bool per_sample = blob_read_uint8(blob);
    const bool own_mask = blob_read_uint8(blob);
    const bool uses_samples = blob_read_uint8(blob);
@@ -9579,8 +9674,12 @@ wvk_shader_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint3
    shader->writes_layer = writes_layer;
    shader->writes_viewport = writes_viewport;
    shader->covers_by_alpha = covers_by_alpha;
-   memcpy(shader->meta_base, meta_base, sizeof(meta_base));
-   shader->meta_words = meta_words;
+   shader->records.vertex = records_vertex;
+   shader->records.slots = record_count ? malloc(record_count * sizeof(uint16_t)) : NULL;
+   if (shader->records.slots) {
+      memcpy(shader->records.slots, record_slots, record_count * sizeof(uint16_t));
+      shader->records.count = shader->records.capacity = record_count;
+   }
    shader->pulled_count = MIN2(pulled_count, WVK_MAX_PULLED_BINDINGS);
    memcpy(shader->pulled_bindings, pulled_bindings, sizeof(pulled_bindings));
    memcpy(shader->workgroup_size, workgroup_size, sizeof(workgroup_size));
@@ -9589,7 +9688,6 @@ wvk_shader_deserialize(struct vk_device *vk_dev, struct blob_reader *blob, uint3
    shader->attribs_read = attribs_read;
    shader->attribs_sint = attribs_sint;
    shader->attribs_uint = attribs_uint;
-   memcpy(shader->set_words, set_words, sizeof(set_words));
    shader->per_sample = per_sample;
    shader->own_mask = own_mask;
    shader->uses_samples = uses_samples;
