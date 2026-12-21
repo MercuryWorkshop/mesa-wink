@@ -17,6 +17,7 @@ CFLAGS="-O1 -g -Wall $(pkg-config --cflags vulkan)"
 LIBS=$(pkg-config --libs vulkan)
 cc $CFLAGS -o "$OUT/wvk_smoke" "$HERE/wvk_smoke.c" $LIBS
 cc $CFLAGS -I"$OUT/shaders" -o "$OUT/wvk_draw" "$HERE/wvk_draw.c" $LIBS
+cc $CFLAGS -I"$OUT/shaders" -o "$OUT/wvk_cells" "$HERE/wvk_cells.c" $LIBS
 if pkg-config --exists sdl3; then
   cc $CFLAGS $(pkg-config --cflags sdl3) -o "$OUT/wvk_window" "$HERE/wvk_window.c" \
      $(pkg-config --libs sdl3) $LIBS $( [ "$(uname)" = Darwin ] && echo -lobjc )
