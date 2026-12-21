@@ -14,6 +14,9 @@
  *   fans      the same of triangle fans, which the driver makes lists of
  *   mixed     two pipelines, two sets, blend constants and scissors taken in
  *             turn: what one draw set, the next must not keep
+ *
+ * All of it is one render pass, and but for the fans must be one of
+ * WebGPU's too: a pass a draw is what the uniform buffer's place in its memory once made of it.
  */
 #include "wvk_test.h"
 
@@ -27,6 +30,27 @@ enum { COLUMNS = 40, ROWS = 25, CELL = 4, CELLS = COLUMNS * ROWS, W = COLUMNS * 
 
 enum mode { SETS, DYNAMIC, SECTIONS, SAME, MULTI, FANS, MIXED, MODES };
 static const char *const names[] = { "sets", "dynamic", "sections", "same", "multi", "fans", "mixed" };
+
+#ifdef __EMSCRIPTEN__
+void wvk_census_line(char *line, size_t size, uint32_t frames);
+#endif
+
+/* WebGPU's render passes since the last call, or -1. */
+static double
+passes_since(void)
+{
+   double passes = -1;
+#ifdef __EMSCRIPTEN__
+   char line[1024];
+   wvk_census_line(line, sizeof(line), 1);
+   const char *at = strstr(line, " passes");
+   while (at && at > line && at[-1] != ' ')
+      --at;
+   if (at)
+      passes = atof(at);
+#endif
+   return passes;
+}
 
 static double
 now_ms(void)
@@ -129,7 +153,7 @@ main(void)
    /* Every cell's quad in its colour, then all of them in white. */
    struct buffer vertices = make_buffer(2 * CELLS * 4 * 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HOST);
    struct buffer indices = make_buffer(20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HOST);
-   struct buffer uniforms = make_buffer((CELLS + 2) * 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HOST);
+   struct buffer uniforms = make_buffer_at((CELLS + 2) * 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HOST, PACKED);
    struct buffer out = make_buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, HOST);
    memcpy(indices.map, (const uint16_t[10]){ 0, 1, 2, 0, 2, 3, 0, 1, 2, 3 }, 20);
    float *v = vertices.map;
@@ -209,6 +233,7 @@ main(void)
 
    for (enum mode mode = 0; mode < MODES; ++mode) {
       double times[FRAMES], record = 0;
+      passes_since();
       for (int frame = 0; frame < FRAMES; ++frame) {
          VK(vkResetDescriptorPool(dev, sets_pool, 0));
          const double t0 = now_ms();
@@ -326,6 +351,9 @@ main(void)
          }
          CHECK(!bad, "%s, frame %d: %d half cells wrong, the first in cell %d", names[mode], frame, bad, first);
       }
+      const double passes = passes_since() / FRAMES;
+      /* A fan's list of indices is made in a compute pass before it. */
+      CHECK(passes <= 1 || mode == FANS, "%s: %.1f render passes for one", names[mode], passes);
       /* The median, of the frames after the first. */
       for (int i = 1; i < FRAMES; ++i) {
          for (int j = i; j > 1 && times[j] < times[j - 1]; --j) {

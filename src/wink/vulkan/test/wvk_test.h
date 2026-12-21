@@ -107,6 +107,10 @@ struct buffer {
 
 #define HOST (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
 
+/* Where an allocator that packs buffers has the second of a block. */
+#define PACKED UINT64_MAX
+
+/* At any other offset, aligned or not. */
 static struct buffer
 make_buffer_at(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, VkDeviceSize offset)
 {
@@ -116,12 +120,12 @@ make_buffer_at(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlag
    }, NULL, &b.buffer));
    VkMemoryRequirements req;
    vkGetBufferMemoryRequirements(dev, b.buffer, &req);
+   if (offset == PACKED)
+      offset = req.alignment;
    VK(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size + offset,
       .memoryTypeIndex = memory_type(req.memoryTypeBits, props),
    }, NULL, &b.memory));
-   CHECK(offset % req.alignment == 0, "buffer memory offset %llu is not aligned to %llu",
-         (unsigned long long)offset, (unsigned long long)req.alignment);
    VK(vkBindBufferMemory(dev, b.buffer, b.memory, offset));
    if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
       VK(vkMapMemory(dev, b.memory, 0, VK_WHOLE_SIZE, 0, &b.map));

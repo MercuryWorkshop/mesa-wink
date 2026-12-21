@@ -1251,10 +1251,13 @@ wvk_census_line(char *line, size_t size, uint32_t frames)
    for (uint32_t i = 0; i < WVK_CENSUS_COUNT; ++i)
       n[i] = __atomic_exchange_n(&wvk_census[i], 0, __ATOMIC_RELAXED) / (double)MAX2(frames, 1);
    snprintf(line, size,
-            "%.1f submits replayed in %.2f ms, %.1f passes, %.1f draws and %.1f repeated; set: %.1f pipelines, "
+            "%.1f submits replayed in %.2f ms, %.1f passes (begun again: %.1f for a query, %.1f an image, %.1f an "
+            "attachment read, %.1f a buffer copied, %.1f a buffer written), %.1f draws and %.1f repeated; set: %.1f pipelines, "
             "%.1f bind groups, %.1f vertex buffers, %.1f index buffers, %.1f others, %.1f kept; made: %.1f bind "
             "groups, %.2f pipelines; %.1f uploads of %.1f KiB, %.1f KiB of push data, %.1f readbacks",
-            n[WVK_CENSUS_SUBMITS], n[WVK_CENSUS_REPLAY_US] / 1e3, n[WVK_CENSUS_PASSES], n[WVK_CENSUS_DRAWS],
+            n[WVK_CENSUS_SUBMITS], n[WVK_CENSUS_REPLAY_US] / 1e3, n[WVK_CENSUS_PASSES],
+            n[WVK_CENSUS_AGAIN_QUERY], n[WVK_CENSUS_AGAIN_IMAGE], n[WVK_CENSUS_AGAIN_ATTACHMENT],
+            n[WVK_CENSUS_AGAIN_COPY], n[WVK_CENSUS_AGAIN_BUFFER], n[WVK_CENSUS_DRAWS],
             n[WVK_CENSUS_REPEATED_DRAWS], n[WVK_CENSUS_SET_PIPELINE], n[WVK_CENSUS_SET_BIND_GROUP],
             n[WVK_CENSUS_SET_VERTEX_BUFFER], n[WVK_CENSUS_SET_INDEX_BUFFER], n[WVK_CENSUS_SET_OTHER],
             n[WVK_CENSUS_KEPT], n[WVK_CENSUS_BIND_GROUPS_MADE], n[WVK_CENSUS_PIPELINES_MADE], n[WVK_CENSUS_UPLOADS],
@@ -3535,6 +3538,15 @@ prepare_depth_bounds(struct wvk_cmd_buffer *cmd)
    wvk_replay_restart_pass(cmd, replay->pass_layer);
 }
 
+/* Counts the pass for `why` if it was begun since `serial`. */
+static void
+count_again(const struct wvk_replay *replay, uint64_t *serial, enum wvk_census_count why)
+{
+   if (*serial != replay->rendering.serial)
+      wvk_count(why, 1);
+   *serial = replay->rendering.serial;
+}
+
 /* Everything a draw needs set on the pass. False skips the draw. */
 static bool
 flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
@@ -3544,12 +3556,14 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    struct wvk_bound_state *st = replay->state;
    WGPURenderPassEncoder pass = replay->pass;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   uint64_t serial = replay->rendering.serial;
 
    /* Reduce between draws so the float attachment never accumulates a
     * long query's overdraw. Its integer query result accumulates in u64. */
    if (replay->precise_view && replay->precise_dirty && !replay->query_held) {
       wvk_replay_restart_pass(cmd, replay->pass_layer);
       pass = replay->pass;
+      count_again(replay, &serial, WVK_CENSUS_AGAIN_QUERY);
    }
 
    if (!pass) {
@@ -3586,11 +3600,14 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    if (!p)
       return false;
    sync_image_textures(cmd, p->layout, WVK_BIND_GRAPHICS);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_IMAGE);
    sync_atomic_buffers(cmd, p->layout, WVK_BIND_GRAPHICS);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_BUFFER);
    snapshot_feedback(cmd, p->layout);
    snapshot_logic_op(cmd);
    prepare_depth_bounds(cmd);
    prepare_discard_rects(cmd);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_ATTACHMENT);
 
    /* A render pass is one usage scope: what the draw reads of buffers it
     * writes, copies; and a draw at odds with what the pass used before, a
@@ -3599,6 +3616,7 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    uint32_t n = gather_buffer_uses(dev, replay, p->layout, WVK_BIND_GRAPHICS, uses, ARRAY_SIZE(uses));
    if (swap_conflicting_reads(dev, replay, uses, n))
       wvk_replay_restart_pass(cmd, replay->pass_layer);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_COPY);
    /* The rest of what it reads: vertex, index and pulled buffers. */
    for (uint32_t slot = 0; slot < p->key.vb_count && n < ARRAY_SIZE(uses); ++slot) {
       const struct wvk_bound_buffer *vb = &st->vb[p->key.vb_bindings[slot]];
@@ -3625,6 +3643,7 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    }
    if (restart)
       wvk_replay_restart_pass(cmd, replay->pass_layer);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_BUFFER);
    for (uint32_t i = 0; i < n; ++i) {
       if (uses[i].group == UINT32_MAX || !find_buffer_swap(replay, uses[i].group, uses[i].binding))
          note_pass_use(replay, uses[i].buffer, uses[i].write);

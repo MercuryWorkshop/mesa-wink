@@ -41,11 +41,13 @@ get_requirements(const struct wvk_device *dev, VkDeviceSize size, VkBufferUsageF
                  VkMemoryRequirements2 *pMemoryRequirements)
 {
    const struct wvk_physical_device *pdev = wvk_device_physical(dev);
-   /* Read-only uniform suballocations can be staged into aligned bindings
-    * by the command replay. Writable and other storage uses still need the
-    * WebGPU alignment. */
+   /* Where WebGPU binds it as it is. Uniform buffers too: what is bound at
+    * 16 bytes, as a capture made on another driver has it, the replay copies
+    * to an aligned buffer, and a copy ends the render pass. An allocator
+    * that packs buffers by what is said here (VMA, and so Minecraft) had a
+    * pass for every draw of it. */
    uint64_t alignment = 16;
-   if (usage & (VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+   if (usage & (VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
                 VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
                 VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT))
       alignment = MAX3(alignment, pdev->limits.minUniformBufferOffsetAlignment,
