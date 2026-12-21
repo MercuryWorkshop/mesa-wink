@@ -176,6 +176,7 @@ note(const char *fmt, ...)
    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                        \
    X(GLint, GetAttribLocation, (GLuint, const GLchar *))                         \
    X(void, Uniform1i, (GLint, GLint))                                           \
+   X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                       \
    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))               \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))
 
@@ -910,6 +911,77 @@ norm16_filtering(void)
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
    p_glDeleteTextures(1, &texture);
+}
+
+/* What a draw leaves in a 16-bit normalized target is a normalized number,
+ * also where the driver keeps the texels as floats: between 0 or -1 and 1,
+ * and zero for NaN, which a pack that blends each frame into the last would
+ * never be rid of. A float target, drawn to by the same program, keeps what
+ * it is given. */
+static void
+norm16_attachments(void)
+{
+   static const char *vs =
+      "#version 330 core\n"
+      "void main() {\n"
+      "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+      "}\n";
+   static const char *write_fs =
+      "#version 330 core\n"
+      "uniform int nan_bits; out vec4 color;\n"
+      "void main() { color = vec4(intBitsToFloat(nan_bits), 2.0, -2.0, 0.25); }\n";
+   static const char *read_fs =
+      "#version 330 core\n"
+      "uniform sampler2D tex; uniform vec4 expected; out vec4 color;\n"
+      "void main() {\n"
+      "  vec4 t = texelFetch(tex, ivec2(0), 0);\n"
+      "  bool number = (floatBitsToInt(t.x) & 0x7fffffff) <= 0x7f800000;\n"
+      "  bool x = expected.x > 8.0 ? !number : number && abs(t.x - expected.x) < 1e-3;\n"
+      "  color = vec4(x, all(lessThan(abs(t.yz - expected.yz), vec2(1e-3))), abs(t.w - expected.w) < 1e-3, 1.0);\n"
+      "}\n";
+   static const struct { GLenum format; const char *name; float expected[4]; } cases[] = {
+      { GL_RGBA16, "unorm16", { 0, 1, 0, 0.25f } },
+      { GL_RGBA32F, "float32", { 9, 2, -2, 0.25f } },
+      { GL_RGBA16_SNORM, "snorm16", { 0, 1, -1, 0.25f } },
+      { GL_RGBA16, "unorm16 again", { 0, 1, 0, 0.25f } },
+   };
+   GLuint write_prog = link_program(vs, write_fs, "norm16 attachments write");
+   GLuint read_prog = link_program(vs, read_fs, "norm16 attachments read");
+   GLuint vao, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, cases[i].format, 1, 1, 0, GL_RGBA, GL_FLOAT, NULL);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+      p_glViewport(0, 0, 1, 1);
+      p_glUseProgram(write_prog);
+      p_glUniform1i(p_glGetUniformLocation(write_prog, "nan_bits"), 0x7fc00000);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glViewport(0, 0, W, H);
+      p_glUseProgram(read_prog);
+      p_glUniform4fv(p_glGetUniformLocation(read_prog, "expected"), 1, cases[i].expected);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t px[4];
+      read_center(px, W, H);
+      CHECK(near(px, 255, 255, 255), "%s attachment: NaN %s, 2 and -2 %s, 0.25 %s", cases[i].name,
+            px[0] ? "right" : "wrong", px[1] ? "right" : "wrong", px[2] ? "right" : "wrong");
+      p_glDeleteTextures(1, &texture);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "norm16 attachments: context failed");
+   p_glUseProgram(0);
+   p_glDeleteProgram(write_prog);
+   p_glDeleteProgram(read_prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
 }
 
 /* A comparison-enabled depth texture is still read as raw depth by
@@ -2952,6 +3024,7 @@ exercise(const char *label, int api, wink_surface *surface)
       vertex_input_types();
       snorm_attachments();
       norm16_filtering();
+      norm16_attachments();
       raw_shadow_depth();
       buffer_read_sources();
       large_buffers();

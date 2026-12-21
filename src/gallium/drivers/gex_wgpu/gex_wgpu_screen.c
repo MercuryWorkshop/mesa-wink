@@ -3697,6 +3697,9 @@ struct gex_wgpu_shader_variant {
    /* The logic op this variant applies, plus one, or zero for none. Part of
     * the key because the operation is compiled into the shader. */
    uint8_t logicop;
+   /* Which outputs it holds to a normalized format's range
+    * (gex_wgpu_norm_outputs). */
+   uint16_t norm_outputs;
    /* Texel word counts of the bound buffer textures this variant's texelFetch
     * lowering was built against. The format is on the sampler view, not in
     * the shader, so it is state and belongs in the key. */
@@ -16042,7 +16045,60 @@ gex_wgpu_lower_logicop_store(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* What a normalized format makes of a colour, where the texture behind it is
+ * a float one (gex_wgpu_format_backing) and would keep it as it came: at
+ * most 1, at least 0 or -1, and zero for NaN. BSL blends each frame's image
+ * into an RGBA16 texture it reads the next frame, and no GPU has a NaN come
+ * out of one; here a pixel's stayed, spread with the filter, and left the
+ * screen black until the texture was made anew.
+ *
+ * Two bits a target, as the shader's key has them: 1 unorm, 2 snorm. What
+ * blending adds to past 1 is not held. */
+static nir_def *
+gex_wgpu_norm_value(nir_builder *b, nir_def *value, unsigned kind)
+{
+   const unsigned bits = value->bit_size;
+   nir_def *v = bits == 32 ? value : nir_f2f32(b, value);
+   /* By its bits: a compiler may take it that no float is NaN. */
+   nir_def *nan = nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, v, 0x7fffffff));
+   v = nir_bcsel(b, nan, nir_imm_float(b, 0.0f), v);
+   v = kind == 1 ? nir_fsat(b, v)
+                 : nir_fclamp(b, v, nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
+   return bits == 32 ? v : nir_f2fN(b, v, bits);
+}
+
+static bool
+gex_wgpu_lower_norm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const uint16_t kinds = *(const uint16_t *)data;
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
+   if (!var || var->data.mode != nir_var_shader_out ||
+       (var->data.location != FRAG_RESULT_COLOR && var->data.location < FRAG_RESULT_DATA0) ||
+       glsl_get_base_type(glsl_without_array(var->type)) != GLSL_TYPE_FLOAT)
+      return false;
+   const unsigned first = var->data.location == FRAG_RESULT_COLOR ? 0 : var->data.location - FRAG_RESULT_DATA0;
+   const unsigned last = MIN2(first + glsl_count_attribute_slots(var->type, false), 8);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *value = intr->src[1].ssa, *out = value;
+   nir_def *index = deref->deref_type == nir_deref_type_array ? deref->arr.index.ssa : NULL;
+   for (unsigned rt = first; rt < last; ++rt) {
+      const unsigned kind = (kinds >> (2 * rt)) & 3;
+      if (!kind)
+         continue;
+      nir_def *held = gex_wgpu_norm_value(b, value, kind);
+      out = index ? nir_bcsel(b, nir_ieq_imm(b, index, rt - first), held, out) : held;
+   }
+   if (out == value)
+      return false;
+   nir_src_rewrite(&intr->src[1], out);
+   return true;
+}
+
 static WGPUTextureFormat gex_wgpu_texture_format(enum pipe_format format);
+static enum pipe_format gex_wgpu_format_backing(enum pipe_format format);
 
 static unsigned
 gex_wgpu_fetch_components(WGPUTextureFormat format)
@@ -16829,6 +16885,23 @@ gex_wgpu_apply_sampler_sharing(nir_shader *nir, const uint8_t *share,
    nir_remove_dead_variables(nir, nir_var_uniform, &options);
 }
 
+/* The targets that need gex_wgpu_norm_value of what the shader writes. */
+static uint16_t
+gex_wgpu_norm_outputs(const struct gex_wgpu_context *ctx, uint32_t written)
+{
+   uint16_t kinds = 0;
+   for (unsigned i = 0; i < MIN2(ctx->color_count, 8); ++i) {
+      const enum pipe_format format = ctx->color_formats[i];
+      if (!ctx->colors[i] || !(written & (1u << i)) || gex_wgpu_format_backing(format) == PIPE_FORMAT_NONE)
+         continue;
+      if (util_format_is_unorm(format))
+         kinds |= 1u << (2 * i);
+      else if (util_format_is_snorm(format))
+         kinds |= 2u << (2 * i);
+   }
+   return kinds;
+}
+
 static WGPUShaderModule
 gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                          bool drawing_triangles,
@@ -16990,6 +17063,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
        ctx->blend->logicop_func != PIPE_LOGICOP_COPY &&
        ctx->blend->logicop_func != PIPE_LOGICOP_NOOP)
          ? (uint8_t)(ctx->blend->logicop_func + 1) : 0u;
+   const uint16_t want_norm = gex_wgpu_norm_outputs(ctx, fs->color_output_mask);
    /* Zero unless the shader reads gl_SamplePosition, so a shader that does
     * not is one variant however the framebuffer's sample count changes. */
    const uint8_t want_sample_positions =
@@ -17159,7 +17233,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    if (!fs->fb_fetch_mask && !fs->texture_count && !retype_outputs && !coord_replace && !unproduced &&
        !want_stipple && point_coord_location == ~0u && !want_point_smooth &&
        line_edge_location == ~0u && !fs->buftex_count &&
-       !want_sample_positions && !want_clip_dist && !want_logicop &&
+       !want_sample_positions && !want_clip_dist && !want_logicop && !want_norm &&
        !want_ignore_sample_mask && !want_drop_color &&
        !fs->reads_interp_offset && !fs->reads_primitive_id &&
        !want_omit_slots && !want_demote_ms && !want_tiled_ms &&
@@ -17290,7 +17364,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       needs_sampler_variant || retype_outputs || coord_replace != 0 ||
       unproduced != 0 || want_stipple || point_coord_location != ~0u ||
       want_point_smooth || line_edge_location != ~0u ||
-      want_sample_positions != 0 || want_clip_dist != 0 || want_logicop != 0 ||
+      want_sample_positions != 0 || want_clip_dist != 0 || want_logicop != 0 || want_norm != 0 ||
       want_ignore_sample_mask || want_drop_color ||
       fs->reads_interp_offset || fs->reads_primitive_id ||
       want_omit_slots != 0 ||
@@ -17322,6 +17396,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                    cached->clip_carrier[0] == clip_carrier[0] &&
                    cached->clip_carrier[1] == clip_carrier[1] &&
                    cached->logicop == want_logicop &&
+                   cached->norm_outputs == want_norm &&
                    cached->line_edge_location == line_edge_location &&
                    cached->line_stipple_pattern == line_stipple_pattern &&
                    cached->line_stipple_factor == line_stipple_factor &&
@@ -17462,6 +17537,12 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          log_dbg("==== gex wide-point FS variant %u\n", told);
          nir_print_shader(variant, stderr); }
    }
+   /* After whatever else changes the colour, and before the fetch splits the
+    * outputs. */
+   if (want_norm) {
+      uint16_t kinds = want_norm;
+      nir_shader_intrinsics_pass(variant, gex_wgpu_lower_norm_output, nir_metadata_control_flow, &kinds);
+   }
    if (fs->fb_fetch_mask)
       gex_wgpu_lower_framebuffer_fetch(variant, fetch_formats, !fs->fb_fetch_native, fetch_samples);
    if (want_ignore_sample_mask)
@@ -17577,6 +17658,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    cached->clip_carrier[0] = clip_carrier[0];
    cached->clip_carrier[1] = clip_carrier[1];
    cached->logicop = want_logicop;
+   cached->norm_outputs = want_norm;
    cached->line_edge_location = line_edge_location;
    cached->line_stipple_pattern = line_stipple_pattern;
    cached->line_stipple_factor = line_stipple_factor;
