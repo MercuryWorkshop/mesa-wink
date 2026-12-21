@@ -97,6 +97,7 @@ note(const char *fmt, ...)
    X(void, CopyBufferSubData, (GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr))  \
    X(void, BindBufferBase, (GLenum, GLuint, GLuint))                            \
    X(void, DispatchCompute, (GLuint, GLuint, GLuint))                          \
+   X(void, BindImageTexture, (GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum)) \
    X(void, MemoryBarrier, (GLbitfield))                                        \
    X(void, EnableVertexAttribArray, (GLuint))                                   \
    X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
@@ -129,6 +130,7 @@ note(const char *fmt, ...)
    X(GLboolean, IsVertexArray, (GLuint))                                         \
    X(GLboolean, IsSampler, (GLuint))                                             \
    X(GLboolean, IsBuffer, (GLuint))                                              \
+   X(void, GetTexLevelParameteriv, (GLenum, GLint, GLenum, GLint *))             \
    X(void, GenTextures, (GLsizei, GLuint *))                                     \
    X(void, BindTexture, (GLenum, GLuint))                                        \
    X(void, ActiveTexture, (GLenum))                                             \
@@ -941,11 +943,21 @@ norm16_attachments(void)
       "  bool x = expected.x > 8.0 ? !number : number && abs(t.x - expected.x) < 1e-3;\n"
       "  color = vec4(x, all(lessThan(abs(t.yz - expected.yz), vec2(1e-3))), abs(t.w - expected.w) < 1e-3, 1.0);\n"
       "}\n";
-   static const struct { GLenum format; const char *name; float expected[4]; } cases[] = {
-      { GL_RGBA16, "unorm16", { 0, 1, 0, 0.25f } },
-      { GL_RGBA32F, "float32", { 9, 2, -2, 0.25f } },
-      { GL_RGBA16_SNORM, "snorm16", { 0, 1, -1, 0.25f } },
-      { GL_RGBA16, "unorm16 again", { 0, 1, 0, 0.25f } },
+   /* And imageStore, to a format the shader names and one it leaves open. */
+   static const char *store_cs =
+      "#version 430 core\n"
+      "layout(local_size_x = 1) in;\n"
+      "layout(%s) uniform writeonly image2D image; uniform int nan_bits;\n"
+      "void main() { imageStore(image, ivec2(0), vec4(intBitsToFloat(nan_bits), 2.0, -2.0, 0.25)); }\n";
+   static const struct { GLenum format; const char *name, *layout; float expected[4]; } cases[] = {
+      { GL_RGBA16, "unorm16", NULL, { 0, 1, 0, 0.25f } },
+      { GL_RGBA32F, "float32", NULL, { 9, 2, -2, 0.25f } },
+      { GL_RGBA16_SNORM, "snorm16", NULL, { 0, 1, -1, 0.25f } },
+      { GL_RGBA16, "unorm16 again", NULL, { 0, 1, 0, 0.25f } },
+      { GL_RGBA16, "unorm16 image", "rgba16", { 0, 1, 0, 0.25f } },
+      { GL_RGBA32F, "float32 image", "rgba32f", { 9, 2, -2, 0.25f } },
+      { GL_RGBA16_SNORM, "snorm16 image", "rgba16_snorm", { 0, 1, -1, 0.25f } },
+      { GL_RGBA16, "open unorm16 image", "", { 0, 1, 0, 0.25f } },
    };
    GLuint write_prog = link_program(vs, write_fs, "norm16 attachments write");
    GLuint read_prog = link_program(vs, read_fs, "norm16 attachments read");
@@ -959,20 +971,39 @@ norm16_attachments(void)
       p_glBindTexture(GL_TEXTURE_2D, texture);
       p_glTexImage2D(GL_TEXTURE_2D, 0, cases[i].format, 1, 1, 0, GL_RGBA, GL_FLOAT, NULL);
       p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-      p_glViewport(0, 0, 1, 1);
-      p_glUseProgram(write_prog);
-      p_glUniform1i(p_glGetUniformLocation(write_prog, "nan_bits"), 0x7fc00000);
-      p_glDrawArrays(GL_TRIANGLES, 0, 3);
-      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      p_glViewport(0, 0, W, H);
+      GLuint store_prog = 0;
+      if (cases[i].layout) {
+         char source[512], *open = NULL;
+         snprintf(source, sizeof(source), store_cs, cases[i].layout);
+         if (!cases[i].layout[0] && (open = strstr(source, "layout() ")))
+            memset(open, ' ', strlen("layout() "));
+         GLuint shader = compile(GL_COMPUTE_SHADER, source);
+         store_prog = p_glCreateProgram();
+         p_glAttachShader(store_prog, shader);
+         p_glLinkProgram(store_prog);
+         p_glDeleteShader(shader);
+         p_glUseProgram(store_prog);
+         p_glUniform1i(p_glGetUniformLocation(store_prog, "nan_bits"), 0x7fc00000);
+         p_glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_WRITE_ONLY, cases[i].format);
+         p_glDispatchCompute(1, 1, 1);
+         p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+      } else {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+         p_glViewport(0, 0, 1, 1);
+         p_glUseProgram(write_prog);
+         p_glUniform1i(p_glGetUniformLocation(write_prog, "nan_bits"), 0x7fc00000);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         p_glViewport(0, 0, W, H);
+      }
       p_glUseProgram(read_prog);
       p_glUniform4fv(p_glGetUniformLocation(read_prog, "expected"), 1, cases[i].expected);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
       uint8_t px[4];
       read_center(px, W, H);
-      CHECK(near(px, 255, 255, 255), "%s attachment: NaN %s, 2 and -2 %s, 0.25 %s", cases[i].name,
+      p_glDeleteProgram(store_prog);
+      CHECK(near(px, 255, 255, 255), "%s: NaN %s, 2 and -2 %s, 0.25 %s", cases[i].name,
             px[0] ? "right" : "wrong", px[1] ? "right" : "wrong", px[2] ? "right" : "wrong");
       p_glDeleteTextures(1, &texture);
    }
@@ -1460,6 +1491,44 @@ object_names(void)
    p_glDeleteTextures(2, textures);
    GLenum err = p_glGetError();
    CHECK(err == GL_NO_ERROR, "object names: GL error 0x%x", err);
+}
+
+/* Outside the core profile an application may bind a name it made up, also
+ * one the driver was about to give out. Each name must stay one object:
+ * textures of different sizes tell. */
+static void
+made_up_names(void)
+{
+   enum { N = 24 };
+   GLuint names[3 * N];
+   unsigned n = 0, bad = 0;
+   for (unsigned i = 0; i < N; ++i)
+      p_glGenTextures(1, &names[n++]);
+   for (unsigned i = 0; i < N; ++i) /* the next ones, never asked for */
+      names[n++] = names[N - 1] + 1 + i;
+   for (unsigned i = N; i < n; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, names[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1 + i, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   }
+   for (unsigned i = 0; i < N; ++i) {
+      p_glGenTextures(1, &names[n]);
+      for (unsigned j = 0; j < n; ++j)
+         bad += names[j] == names[n];
+      p_glBindTexture(GL_TEXTURE_2D, names[n]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1 + n, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      ++n;
+   }
+   CHECK(!bad, "made-up names: glGenTextures gave out %u that were in use", bad);
+   for (unsigned i = N; i < n; ++i) {
+      GLint width = 0;
+      p_glBindTexture(GL_TEXTURE_2D, names[i]);
+      p_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+      bad += width != (GLint)(1 + i);
+   }
+   CHECK(!bad, "made-up names: %u textures are not the ones made", bad);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(n, names);
+   CHECK(p_glGetError() == GL_NO_ERROR, "made-up names: GL error");
 }
 
 /* GL's provoking vertex is the last of a triangle and WGSL's the first: the
@@ -3116,6 +3185,11 @@ exercise(const char *label, int api, wink_surface *surface)
       object_names();
       batched_copies();
       unlimited_frames(surface);
+   }
+
+   if (api == WINK_API_OPENGL_COMPAT) {
+      object_names();
+      made_up_names();
    }
 
    p_glBindVertexArray(0);
