@@ -27,8 +27,7 @@ struct wvk_records {
 uint32_t wvk_records_place(struct wvk_records *records, uint32_t group, uint32_t slot);
 
 /* Word `word` of the record of binding `slot` of `group` (see
- * wvk_descriptor_set_layout.h, WVK_META_OFFSET); `meta` is where each
- * group's records start, in words. */
+ * wvk_descriptor_set_layout.h, WVK_META_OFFSET), which `records` then has. */
 nir_def *wvk_nir_load_meta(struct nir_builder *b, struct wvk_records *records, uint32_t group, uint32_t slot,
                            uint32_t word);
 

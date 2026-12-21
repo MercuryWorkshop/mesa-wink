@@ -8,6 +8,7 @@
  *   - the limits and the layout Iris looks for, found as it does
  *   - a texture chosen as it runs among a constant array's; a vertex
  *     shader's texture; swizzles of both, which are the set's records'
+ *   - a geometry shader that reads the set too
  *   - descriptors written again between draws' submits
  *   - a dispatch that writes one buffer as two of the set's, after buffers
  *     of more memories than are merged
@@ -18,6 +19,7 @@
 
 #include "heap_comp.h"
 #include "heap_frag.h"
+#include "heap_geom.h"
 #include "heap_vert.h"
 #include "unbound_frag.h"
 
@@ -58,7 +60,7 @@ supported(uint32_t images)
 }
 
 static VkResult
-make_pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, VkPipeline *pipeline)
+make_pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule gs, VkShaderModule fs, VkPipeline *pipeline)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    const VkDynamicState dynamic[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
@@ -68,12 +70,14 @@ make_pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, VkP
          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
          .colorAttachmentCount = 1, .pColorAttachmentFormats = &format,
       },
-      .stageCount = 2,
+      .stageCount = gs ? 3 : 2,
       .pStages = (const VkPipelineShaderStageCreateInfo[]){
          { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
          { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
            .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = gs, .pName = "main" },
       },
       .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO },
@@ -187,7 +191,7 @@ main(void)
    };
    test_init(2, extensions, &(VkPhysicalDeviceFeatures2){
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &rendering,
-      .features = { .shaderSampledImageArrayDynamicIndexing = VK_TRUE } });
+      .features = { .shaderSampledImageArrayDynamicIndexing = VK_TRUE, .geometryShader = VK_TRUE } });
    PFN_vkCmdBeginRenderingKHR begin_rendering =
       (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(dev, "vkCmdBeginRenderingKHR");
    PFN_vkCmdEndRenderingKHR end_rendering =
@@ -250,9 +254,11 @@ main(void)
    VkShaderModule vs = make_module(spv_heap_vert, sizeof(spv_heap_vert));
    VkShaderModule fs = make_module(spv_heap_frag, sizeof(spv_heap_frag));
    VkShaderModule bad = make_module(spv_unbound_frag, sizeof(spv_unbound_frag));
-   VkPipeline pipeline = VK_NULL_HANDLE, none = VK_NULL_HANDLE;
-   VK(make_pipeline(layout, vs, fs, &pipeline));
-   const VkResult refused = make_pipeline(layout, vs, bad, &none);
+   VkShaderModule gs = make_module(spv_heap_geom, sizeof(spv_heap_geom));
+   VkPipeline pipeline = VK_NULL_HANDLE, with_gs = VK_NULL_HANDLE, none = VK_NULL_HANDLE;
+   VK(make_pipeline(layout, vs, VK_NULL_HANDLE, fs, &pipeline));
+   VK(make_pipeline(layout, vs, gs, fs, &with_gs));
+   const VkResult refused = make_pipeline(layout, vs, VK_NULL_HANDLE, bad, &none);
    CHECK(refused != VK_SUCCESS, "a pipeline of a shader that indexes the whole set");
 
    /* Four textures of a quarter of red, and each a colour of its own in
@@ -294,7 +300,8 @@ main(void)
    struct image target = make_image(W, H, VK_FORMAT_R8G8B8A8_UNORM,
                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
-   for (int frame = 0; frame < 2; ++frame) {
+   /* The last frame is the second's, through the geometry shader. */
+   for (int frame = 0; frame < 3; ++frame) {
       cmd = begin();
       begin_rendering(cmd, &(VkRenderingInfo){
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1,
@@ -305,7 +312,7 @@ main(void)
             .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
       });
       vkCmdSetViewport(cmd, 0, 1, &(VkViewport){ 0, 0, W, H, 0, 1 });
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, frame == 2 ? with_gs : pipeline);
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
       for (uint32_t i = 0; i < 4; ++i) {
          vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){ { i * W / 4, 0 }, { W / 4, H } });
@@ -335,7 +342,7 @@ main(void)
               .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
               .pBufferInfo = &(VkDescriptorBufferInfo){ tint.buffer, 0, 16 } },
          }, 0, NULL);
-      } else {
+      } else if (frame == 1) {
          write_image(set, at[1], views[5]);
       }
       submit_and_wait(cmd);
@@ -365,6 +372,8 @@ main(void)
    free_buffer(&out);
    vkDestroySampler(dev, sampler, NULL);
    vkDestroyPipeline(dev, pipeline, NULL);
+   vkDestroyPipeline(dev, with_gs, NULL);
+   vkDestroyShaderModule(dev, gs, NULL);
    vkDestroyShaderModule(dev, vs, NULL);
    vkDestroyShaderModule(dev, fs, NULL);
    vkDestroyShaderModule(dev, bad, NULL);
