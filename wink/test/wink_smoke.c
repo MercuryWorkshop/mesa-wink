@@ -1105,6 +1105,46 @@ buffer_read_sources(void)
    p_glDeleteBuffers(3, buffers);
 }
 
+/* A buffer past WebGPU's default maxBufferSize of 256 MiB, which Sodium's
+ * vertex arenas are with a shader pack, takes copies at its far end; and one
+ * no device takes is GL_OUT_OF_MEMORY, with the context as it was. The big
+ * one is read through a small one: a read of it would copy it whole. */
+static void
+large_buffers(void)
+{
+   const GLsizeiptr size = 440611920;
+   GLint most = 0;
+   p_glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &most);
+   if (most < size) {
+      note("large buffers: the device binds %d bytes, skipped", most);
+      return;
+   }
+   const uint32_t original[4] = {5, 13, 31, 53};
+   uint32_t data[4] = {0};
+   GLuint buffers[3];
+   p_glGenBuffers(3, buffers);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]);
+   p_glBufferData(GL_COPY_READ_BUFFER, sizeof(original), original, GL_STATIC_DRAW);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
+   p_glBufferStorage(GL_COPY_WRITE_BUFFER, size, NULL, 0);
+   GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "large buffer: error 0x%x", error);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, size - 16, 16);
+   p_glBufferData(GL_COPY_READ_BUFFER, sizeof(original), NULL, GL_STATIC_DRAW);
+   p_glCopyBufferSubData(GL_COPY_WRITE_BUFFER, GL_COPY_READ_BUFFER, size - 16, 0, 16);
+   p_glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof(data), data);
+   CHECK(memcmp(data, original, sizeof(data)) == 0, "large buffer copy: %u %u %u %u",
+         data[0], data[1], data[2], data[3]);
+
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[2]);
+   p_glBufferStorage(GL_COPY_WRITE_BUFFER, 0x7ffffff8, NULL, 0);
+   error = p_glGetError();
+   CHECK(error == GL_OUT_OF_MEMORY, "too large a buffer: error 0x%x", error);
+   p_glDeleteBuffers(3, buffers);
+   p_glFinish();
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "large buffers: context failed");
+}
+
 /* Repeated triangles in a single draw must read earlier primitives' writes.
  * Three increments distinguish coherent fetch from a once-per-draw snapshot. */
 static void
@@ -2588,6 +2628,7 @@ exercise(const char *label, int api, wink_surface *surface)
       norm16_filtering();
       raw_shadow_depth();
       buffer_read_sources();
+   large_buffers();
    }
 
    p_glBindVertexArray(0);

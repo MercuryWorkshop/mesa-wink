@@ -2330,6 +2330,9 @@ struct gex_wgpu_screen {
     * sampler bindings, after reserving textures for images and copies. */
    uint32_t max_fs_samplers;
    uint32_t max_storage_buffer_size;
+   /* The largest buffer the device makes, as gex_wgpu_resource_create sizes
+    * them: a multiple of sixteen that pipe_box's signed offsets reach. */
+   uint32_t max_buffer_size;
    /* Buffers and textures let go of, destroyed once nothing recorded may
     * still use them: see gex_wgpu_doom. `doom_serial` counts them, and
     * `open_encoders` is each context whose pending encoder is open, with
@@ -7066,6 +7069,20 @@ gex_wgpu_shadow_ensure(struct gex_wgpu_resource *gex)
       ++gex_wgpu_buffers_live;
    }
    return gex->shadow;
+}
+
+/* The shadow of a copy's destination, which only saves a later CPU read the
+ * readback. Not worth the whole buffer again in the wasm heap for the ones
+ * past WebGPU's default maxBufferSize -- Sodium's vertex arenas reach 440 MiB
+ * with a shader pack, and 1.5 GiB at most -- of a heap of 4 GiB. */
+#define GEX_WGPU_COPY_SHADOW_MAX (256u << 20)
+
+static bool
+gex_wgpu_shadow_for_copy(struct gex_wgpu_resource *gex)
+{
+   if (!gex->shadow && gex->allocation_size > GEX_WGPU_COPY_SHADOW_MAX)
+      return false;
+   return gex_wgpu_shadow_ensure(gex) != NULL;
 }
 
 /* glthread's WINK_ASYNC_MAP (gex_wgpu_public.h): the shadow
@@ -21081,17 +21098,21 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
        * union of every usage a GL buffer might later be bound for, precisely
        * because the creating target does not predict it. Only an *unsupported*
        * bind is worth refusing. */
-      if (templ->width0 == 0 || templ->width0 > (1u << 30) ||
+      /* A size past the device's maxBufferSize has to be refused here, where
+       * it is GL_OUT_OF_MEMORY to the application: WebGPU hands back an
+       * invalid buffer instead, and every submit that names it is lost. */
+      if (templ->width0 == 0 ||
+          templ->width0 > gex_screen(screen)->max_buffer_size ||
           templ->height0 != 1 || templ->depth0 != 1 || templ->array_size != 1 ||
           templ->last_level != 0 || templ->nr_samples > 1 ||
           templ->nr_storage_samples > 1 || (templ->bind & ~allowed)) {
          /* u_upload does not check for a NULL resource, so a refusal here
           * surfaces as an out-of-bounds access inside it. */
          fprintf(stderr,
-                 "gex-wgpu: buffer resource refused: width0=%u bind=0x%x "
-                 "unsupported=0x%x usage=%u\n",
-                 templ->width0, templ->bind, templ->bind & ~allowed,
-                 templ->usage);
+                 "gex-wgpu: buffer resource refused: width0=%u (the device "
+                 "takes %u) bind=0x%x unsupported=0x%x usage=%u\n",
+                 templ->width0, gex_screen(screen)->max_buffer_size,
+                 templ->bind, templ->bind & ~allowed, templ->usage);
          return NULL;
       }
       struct gex_wgpu_resource *resource = CALLOC_STRUCT(gex_wgpu_resource);
@@ -30175,7 +30196,7 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
        * Otherwise the ordinary readback path below stays. */
       if (!gex_src->gpu_written && !gex_dst->gpu_written &&
           gex_src->shadow && (gex_dst->shadow || !gex_dst->bytes_written) &&
-          gex_wgpu_shadow_ensure(gex_dst)) {
+          gex_wgpu_shadow_for_copy(gex_dst)) {
          memmove(gex_dst->shadow + dst_offset, gex_src->shadow + src_offset, size);
          if (gex_dst->persistent_sent &&
              dst_offset + size <= gex_dst->persistent_sent_size)
@@ -30252,7 +30273,7 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
     * keeps the destination's shadow current, anything else stops trusting it. */
    if (!gex_src->gpu_written && !gex_dst->gpu_written &&
        gex_src->shadow && (gex_dst->shadow || !gex_dst->bytes_written) &&
-       gex_wgpu_shadow_ensure(gex_dst)) {
+       gex_wgpu_shadow_for_copy(gex_dst)) {
       memmove(gex_dst->shadow + dst_offset, gex_src->shadow + src_offset, size);
       gex_dst->bytes_written += size;
    } else {
@@ -55055,6 +55076,7 @@ gex_wgpu_screen_create(WGPUDevice device)
    screen->max_samplers = GEX_WGPU_MAX_STAGE_SAMPLERS;
    screen->max_fs_samplers = GEX_WGPU_MAX_STAGE_SAMPLERS;
    screen->max_storage_buffer_size = 0;
+   screen->max_buffer_size = 256u << 20;     /* likewise guaranteed */
    screen->uniform_offset_alignment = 256;   /* WebGPU's default, the worst */
    screen->storage_offset_alignment = 256;
    const bool got_limits =
@@ -55162,7 +55184,12 @@ gex_wgpu_screen_create(WGPUDevice device)
       screen->max_storage_buffer_size =
          limits.maxStorageBufferBindingSize == WGPU_LIMIT_U64_UNDEFINED
             ? 0 : (uint32_t)MIN2(limits.maxStorageBufferBindingSize,
-                                 (uint64_t)UINT32_MAX);
+                                 (uint64_t)INT32_MAX & ~15ull);
+      if (limits.maxBufferSize != WGPU_LIMIT_U64_UNDEFINED &&
+          limits.maxBufferSize > 0)
+         screen->max_buffer_size =
+            (uint32_t)MIN2(limits.maxBufferSize & ~15ull,
+                           (uint64_t)INT32_MAX & ~15ull);
    }
    /* The caps are sized from these, so a limit the device did not grant is a
     * GL feature the frontend will not enable. Report them rather than leaving

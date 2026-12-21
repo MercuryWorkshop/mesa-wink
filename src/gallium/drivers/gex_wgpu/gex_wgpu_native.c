@@ -415,6 +415,14 @@ create_device(void)
       GEX_WANT(maxTextureDimension2D, 16384);
       GEX_WANT(maxTextureDimension3D, 2048);
       GEX_WANT(maxTextureArrayLayers, 2048);
+      /* Buffers, 256 MiB unless more is asked for (library_wink.js). */
+#define GEX_WANT64(field)                                                   \
+      if (adapter_limits.field != WGPU_LIMIT_U64_UNDEFINED &&               \
+          adapter_limits.field > 0)                                         \
+         limits.field = MIN2(adapter_limits.field, (uint64_t)1 << 31)
+      GEX_WANT64(maxBufferSize);
+      GEX_WANT64(maxStorageBufferBindingSize);
+#undef GEX_WANT64
       /* The alignment limits run the other way: *lower* is better, and the
        * default is the worst allowed. WebGPU will not grant below 32 for
        * these, so ask for the adapter's own value clamped up to that floor --
@@ -466,6 +474,8 @@ create_device(void)
          GEX_CAP(maxSampledTexturesPerShaderStage)
          GEX_CAP(maxSamplersPerShaderStage)
          GEX_CAP(maxColorAttachmentBytesPerSample)
+         GEX_CAP(maxBufferSize)
+         GEX_CAP(maxStorageBufferBindingSize)
 #undef GEX_CAP_STAGE
 #undef GEX_CAP
          cap += used;

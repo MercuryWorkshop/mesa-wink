@@ -972,8 +972,8 @@ _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
  * is the driver thread's own. Anything else, and every GetError inside
  * Begin/End, asks the driver thread. What this does not foresee is an
  * allocation failing there (GL_OUT_OF_MEMORY): gex_wgpu_resource_create
- * refuses no buffer of 1 GiB or less, but its calloc and WebGPU's buffer can
- * fail. */
+ * refuses no buffer the device takes, 256 MiB at least, but its calloc and
+ * WebGPU's buffer can fail. */
 uint64_t _mesa_glthread_remote_answers[9];
 
 static bool

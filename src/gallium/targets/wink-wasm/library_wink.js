@@ -156,6 +156,12 @@ var LibraryWink = {
       'maxTextureDimension2D': 16384,
       'maxTextureDimension3D': 2048,
       'maxTextureArrayLayers': 2048,
+      // The default is 256 MiB, and 128 MiB of one bound as storage: Sodium's
+      // vertex arenas pass the first with a shader pack's wider vertices. The
+      // largest a signed 32-bit byte count and offset, which GL's are here,
+      // can address.
+      'maxBufferSize': 2147483648,
+      'maxStorageBufferBindingSize': 2147483648,
     },
     // Alignments run the other way: lower is better, and 32 is WebGPU's floor.
     limitsDown: {
