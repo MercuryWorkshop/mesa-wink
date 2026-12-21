@@ -131,6 +131,18 @@ add_range(struct util_dynarray *ranges, struct wvk_device_memory *mem, uint64_t 
    const uint64_t end = MIN2(align64(offset + size, 4), mem->buffer_size);
    if (end <= start)
       return;
+   /* Draws one after another mostly read the same: one range with one of
+    * the last few that it meets, which a submit then has few of to sort. */
+   const uint32_t count = util_dynarray_num_elements(ranges, struct wvk_mem_range);
+   struct wvk_mem_range *r = util_dynarray_begin(ranges);
+   for (uint32_t i = count; i-- > 0 && count - i <= 8;) {
+      if (r[i].mem == mem && start <= r[i].offset + r[i].size && r[i].offset <= end) {
+         const uint64_t from = MIN2(r[i].offset, start), to = MAX2(r[i].offset + r[i].size, end);
+         r[i].offset = from;
+         r[i].size = to - from;
+         return;
+      }
+   }
    util_dynarray_append(ranges, ((struct wvk_mem_range){ mem, start, end - start }));
 }
 

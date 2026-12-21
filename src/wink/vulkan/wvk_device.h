@@ -61,6 +61,8 @@ struct wvk_device {
    struct hash_table *pipeline_layouts;     /* struct wvk_layout */
    struct hash_table *render_pipelines;     /* struct wvk_render_pipeline */
    struct hash_table *compute_pipelines;    /* struct wvk_compute_pipeline */
+   /* Counts the times some were let go of. */
+   uint64_t pruned_pipelines;
    uint64_t next_shader_id;
    /* How many live shaders have each id (a variant cache's hit has the
     * cached one's), under cache_lock: the render and compute pipelines of

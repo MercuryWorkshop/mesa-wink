@@ -748,6 +748,7 @@ void
 wvk_device_prune_pipelines(struct wvk_device *dev, uint64_t id)
 {
    simple_mtx_lock(&dev->cache_lock);
+   p_atomic_inc(&dev->pruned_pipelines);
    hash_table_foreach(dev->render_pipelines, he) {
       struct wvk_render_pipeline *p = (void *)he->key;
       if (p->key.vs != id && p->key.fs != id)
@@ -1102,6 +1103,23 @@ struct wvk_bound_state {
    struct wvk_device_memory *merged_mem[WVK_MAX_MERGED_BUFFERS];
    /* The last draw's pipeline layout. */
    struct wvk_layout *graphics_layout;
+
+   /* The last draw's shaders, and what they were chosen by but for the
+    * dynamic state, which is clean while they are the ones
+    * (select_draw_shaders). */
+   struct {
+      bool valid;
+      uint8_t shape;
+      uint32_t pass_serial;
+      uint32_t samples;
+      uint32_t stats;
+      const struct wvk_shader *bound_vs, *bound_fs, *before;
+      struct wvk_shader *vs, *fs;
+      struct wvk_bound_views vs_views, fs_views;
+   } selected;
+   /* And its pipeline, as of dev->pruned_pipelines. */
+   struct wvk_render_pipeline *last_pipeline;
+   uint64_t last_pipeline_pruned;
 
    /* Whether the draw's viewport is of positive height. */
    bool pipeline_flipped;
@@ -3080,17 +3098,22 @@ static struct wvk_render_pipeline *
 get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool indexed)
 {
    struct wvk_bound_state *st = cmd->replay->state;
-   struct wvk_render_pipeline *key = calloc(1, sizeof(*key));
-   if (!key)
-      return NULL;
-   build_render_key(cmd, indexed, &key->key);
-   if (key->key.unfetchable) {
+   struct wvk_render_key now;
+   build_render_key(cmd, indexed, &now);
+   if (now.unfetchable) {
       mesa_logw_once("a draw of a vertex format neither WebGPU nor the vertex shader can read");
-      free(key);
       return NULL;
    }
    struct wvk_shader *const stages[] = { st->vs, st->fs };
-   key->key.bindings = binding_variant(dev, st, WVK_BIND_GRAPHICS, stages, 2);
+   now.bindings = binding_variant(dev, st, WVK_BIND_GRAPHICS, stages, 2);
+   if (st->last_pipeline && st->last_pipeline_pruned == p_atomic_read(&dev->pruned_pipelines) &&
+       !memcmp(&st->last_pipeline->key, &now, sizeof(now)))
+      return st->last_pipeline;
+   st->last_pipeline_pruned = p_atomic_read(&dev->pruned_pipelines);
+   struct wvk_render_pipeline *key = calloc(1, sizeof(*key));
+   if (!key)
+      return NULL;
+   memcpy(&key->key, &now, sizeof(now));
    key->hash = _mesa_hash_data(&key->key, sizeof(key->key));
 
    simple_mtx_lock(&dev->cache_lock);
@@ -3098,7 +3121,8 @@ get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool ind
    if (he) {
       simple_mtx_unlock(&dev->cache_lock);
       free(key);
-      return (struct wvk_render_pipeline *)he->key;
+      st->last_pipeline = (struct wvk_render_pipeline *)he->key;
+      return st->last_pipeline;
    }
    struct wvk_shader *const shaders[] = { st->vs, st->fs };
    key->layout = get_layout(dev, shaders, 2, key->key.bindings);
@@ -3112,6 +3136,7 @@ get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool ind
    wvk_count(WVK_CENSUS_PIPELINES_MADE, 1);
    _mesa_hash_table_insert(dev->render_pipelines, key, key);
    simple_mtx_unlock(&dev->cache_lock);
+   st->last_pipeline = key;
    return key;
 }
 
@@ -4512,12 +4537,26 @@ bound_views(const struct wvk_device *dev, const struct wvk_bound_state *st, uint
 
 static bool lines_placed(const struct wvk_cmd_buffer *cmd);
 
+/* Whether any dynamic state changed since the last draw's shaders were
+ * chosen, but what never chooses one. */
+static bool
+draw_state_dirty(const struct vk_dynamic_graphics_state *dyn)
+{
+   BITSET_DECLARE(dirty, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   BITSET_COPY(dirty, dyn->dirty);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+   return !BITSET_IS_EMPTY(dirty);
+}
+
 static void
 select_draw_shaders(struct wvk_cmd_buffer *cmd)
 {
    struct wvk_replay *replay = cmd->replay;
    struct wvk_bound_state *st = replay->state;
-   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct wvk_device *dev = wvk_cmd_buffer_device(cmd);
    const unsigned samples = replay->rendering.empty && dyn->ms.rasterization_samples
                                ? dyn->ms.rasterization_samples
@@ -4546,10 +4585,20 @@ select_draw_shaders(struct wvk_cmd_buffer *cmd)
                                      : st->bound_gs  ? st->bound_gs
                                      : st->bound_tes ? st->bound_tes
                                                      : st->bound_vs;
+   const uint32_t stats = wvk_replay_stats(replay) | (replay->precise_view && !replay->query_held
+                                                         ? WVK_PRECISE_QUERY_SLOT(replay->precise_slot) : 0);
+   if (st->selected.valid && st->selected.pass_serial == replay->rendering.serial &&
+       st->selected.bound_vs == st->bound_vs && st->selected.bound_fs == st->bound_fs &&
+       st->selected.before == before && st->selected.shape == shape && st->selected.samples == samples &&
+       st->selected.stats == stats && !draw_state_dirty(dyn) &&
+       !memcmp(&st->selected.fs_views, &fs_images, sizeof(fs_images)) &&
+       !memcmp(&st->selected.vs_views, &vs_images, sizeof(vs_images))) {
+      st->vs = st->selected.vs;
+      st->fs = st->selected.fs;
+      return;
+   }
    st->fs = wvk_shader_draw_variant(dev, st->bound_fs, before, dyn, samples, has_depth, color_formats, &fs_images,
-                                    shape, 0, wvk_replay_stats(replay) |
-                                    (replay->precise_view && !replay->query_held
-                                       ? WVK_PRECISE_QUERY_SLOT(replay->precise_slot) : 0));
+                                    shape, 0, stats);
    st->vs = wvk_shader_draw_variant(dev, st->bound_vs, st->fs, dyn, samples, has_depth, color_formats, &vs_images,
                                     shape, 0, 0);
    /* No fragment shader to do the depth bounds test: the driver's. And the
@@ -4558,6 +4607,20 @@ select_draw_shaders(struct wvk_cmd_buffer *cmd)
       st->fs = dev->depth_bounds_fs;
    else if (!st->fs && dyn->dr.enable)
       st->fs = dev->discard_fs;
+
+   st->selected.valid = true;
+   st->selected.pass_serial = replay->rendering.serial;
+   st->selected.bound_vs = st->bound_vs;
+   st->selected.bound_fs = st->bound_fs;
+   st->selected.before = before;
+   st->selected.shape = shape;
+   st->selected.samples = samples;
+   st->selected.stats = stats;
+   st->selected.vs = st->vs;
+   st->selected.fs = st->fs;
+   st->selected.vs_views = vs_images;
+   st->selected.fs_views = fs_images;
+   vk_dynamic_graphics_state_clear_dirty(dyn);
 }
 
 /* Whether a draw's points are quads of the size the vertex shader gives
