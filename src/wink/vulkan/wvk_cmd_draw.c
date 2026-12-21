@@ -4371,6 +4371,21 @@ is_merged_type(VkDescriptorType type)
           type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
 }
 
+/* Whether a buffer of the bound sets is one the merges are of: any of a
+ * draw's, and those of a dispatch that its shader has, of sets that may
+ * have hundreds more. */
+static bool
+may_merge(const struct wvk_bound_state *st, uint32_t bind_point, uint32_t group, uint32_t slot)
+{
+   if (bind_point != WVK_BIND_COMPUTE || !st->bound_cs)
+      return true;
+   for (uint32_t i = 0; i < st->bound_cs->binding_count; ++i) {
+      if (st->bound_cs->bindings[i].group == group && st->bound_cs->bindings[i].binding == slot)
+         return true;
+   }
+   return false;
+}
+
 /* The WGPUBuffers of the storage and texel buffers bound at `bind_point`,
  * in the order the sets have them: each one's merged binding, alike for
  * every stage of the draw. Their memory in `mems`. */
@@ -4383,7 +4398,7 @@ merge_buffers(const struct wvk_bound_state *st, uint32_t bind_point, WGPUBuffer 
       const struct wvk_descriptor_set *set = st->sets[bind_point][g].set;
       for (uint32_t slot = 0; set && slot < set->layout->slot_count; ++slot) {
          const struct wvk_descriptor_slot *ds = &set->layout->slots[slot];
-         if (!is_merged_type(set->layout->bindings[ds->binding].type))
+         if (!is_merged_type(set->layout->bindings[ds->binding].type) || !may_merge(st, bind_point, g, slot))
             continue;
          bool sampler;
          uint32_t dynamic_index;
@@ -4420,7 +4435,7 @@ note_merged(struct wvk_replay *replay, const struct wvk_bound_state *st, uint32_
       const struct wvk_descriptor_set *set = bound->set;
       for (uint32_t slot = 0; set && slot < set->layout->slot_count; ++slot) {
          const VkDescriptorType type = set->layout->bindings[set->layout->slots[slot].binding].type;
-         if (!is_merged_type(type))
+         if (!is_merged_type(type) || !may_merge(st, bind_point, g, slot))
             continue;
          bool sampler;
          uint32_t dynamic_index;
@@ -4479,6 +4494,8 @@ bound_merges(const struct wvk_device *dev, const struct wvk_bound_state *st, uin
             if (type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
                 type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
                continue;
+            if (!may_merge(st, bind_point, g, slot))
+               continue;
             bool sampler;
             uint32_t dynamic_index;
             const struct wvk_descriptor *d = slot_descriptor(set, slot, &sampler, &dynamic_index);
@@ -4508,7 +4525,8 @@ bound_merges(const struct wvk_device *dev, const struct wvk_bound_state *st, uin
    for (uint32_t g = 0; g < WVK_MAX_GROUPS; ++g) {
       const struct wvk_descriptor_set *set = st->sets[bind_point][g].set;
       for (uint32_t slot = 0; set && slot < set->layout->slot_count && slot < 1024; ++slot) {
-         if (!is_merged_type(set->layout->bindings[set->layout->slots[slot].binding].type))
+         if (!is_merged_type(set->layout->bindings[set->layout->slots[slot].binding].type) ||
+             !may_merge(st, bind_point, g, slot))
             continue;
          bool sampler;
          uint32_t dynamic_index;

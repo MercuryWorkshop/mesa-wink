@@ -9403,7 +9403,7 @@ wvk_shader_dispatch_variant(struct wvk_device *dev, struct wvk_shader *shader, c
 {
    if (!shader || !shader->source ||
        (!shader->unformatted_count && !shader->cube_sample_count && !shader->flat_view_count &&
-        !shader->reduce_samplers.count && !shader->min_lod_views.count))
+        !shader->reduce_samplers.count && !shader->min_lod_views.count && !(views && views->merge_count)))
       return shader;
    struct wvk_shader_key key = shader->key;
    if (key_image_formats(shader, views, &key))
