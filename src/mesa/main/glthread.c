@@ -348,6 +348,9 @@ free_vao(void *data, UNUSED void *userData)
 }
 
 static void glthread_disable(struct gl_context *ctx);
+#if MESA_GLTHREAD_REMOTE
+static void glthread_names_free(struct glthread_state *glthread);
+#endif
 
 void
 _mesa_glthread_destroy(struct gl_context *ctx)
@@ -358,6 +361,9 @@ _mesa_glthread_destroy(struct gl_context *ctx)
 
    if (util_queue_is_initialized(&glthread->queue)) {
       util_queue_destroy(&glthread->queue);
+#if MESA_GLTHREAD_REMOTE
+      glthread_names_free(glthread);
+#endif
 
       for (unsigned i = 0; i < MARSHAL_MAX_BATCHES; i++)
          util_queue_fence_destroy(&glthread->batches[i].fence);
@@ -957,8 +963,8 @@ _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
  * and GetError, and clears errors before every map: ~19 round trips a frame,
  * ~17 of them these four (2026-12-08).
  *
- * CreateBuffers hands out names glGenBuffers reserved on the driver thread, 64
- * to a round trip, and queues their objects' creation: what glCreateBuffers
+ * CreateBuffers hands out names glGenBuffers reserved on the driver thread
+ * (WINK_ASYNC_NAMES), and queues their objects' creation: what glCreateBuffers
  * does with names it finds itself (_mesa_create_reserved_buffers). Until then
  * a reserved name is a glGenBuffers name the application never saw: IsBuffer
  * is false for it and nothing else can bind it. BufferStorage is queued, its
@@ -1001,8 +1007,10 @@ glthread_async_buffers(void)
  * finds. That changes GL: an error raised by a draw is printed instead of
  * returned. It is exact for a caller that clears errors (renderpearl's
  * clearGlErrors, which asked main ~1.1 times a frame on 263n and waited
- * ~1 ms a frame for it, 2026-12-09), and loses the error for a caller that
- * checks one. Off unless set to 1. */
+ * ~1 ms a frame for it, 2026-12-09; with Iris, 8 times and 4-11 ms), and
+ * loses the error for a caller that checks one. The error callers check for
+ * is GL_OUT_OF_MEMORY, so the first GetError after a big allocation still
+ * asks. Off unless set to 1. */
 static bool
 glthread_geterror_nowait(void)
 {
@@ -1036,7 +1044,7 @@ _mesa_glthread_remote_GetError(struct gl_context *ctx, GLenum *ret)
       _mesa_glthread_remote_answers[0]++;
       return true;
    }
-   if (glthread_geterror_nowait()) {
+   if (glthread_geterror_nowait() && !glthread->big_alloc_queued) {
       _mesa_glthread_call_async(ctx, glthread_geterror_run, NULL, NULL);
       /* The slot is clear again once the job has run. */
       glthread->error_seq = glthread->cmd_seq;
@@ -1050,6 +1058,7 @@ _mesa_glthread_remote_GetError(struct gl_context *ctx, GLenum *ret)
    /* Everything queued before it has run, and the slot is clear again. */
    glthread->error_seq = glthread->cmd_seq;
    glthread->error_safe = 0;
+   glthread->big_alloc_queued = false;
    _mesa_glthread_remote_answers[1]++;
    return true;
 }
@@ -1080,36 +1089,219 @@ glthread_fresh_take(struct glthread_state *glthread, GLuint name)
 }
 
 void
-_mesa_glthread_remote_forget_names(struct gl_context *ctx, GLsizei n,
-                                   const GLuint *names)
+_mesa_glthread_remote_forget_buffers(struct gl_context *ctx, GLsizei n,
+                                     const GLuint *names)
 {
    struct glthread_state *glthread = &ctx->GLThread;
+   _mesa_glthread_remote_forget_names(ctx, BITFIELD_BIT(GLTHREAD_GEN_BUFFERS),
+                                      n, names);
    for (GLsizei i = 0; names && i < n; ++i) {
       glthread_fresh_take(glthread, names[i]);
-      /* A reserved name deleted before it was handed out is free again on
-       * the driver thread, which may give it out once more. */
-      for (unsigned j = 0; j < glthread->name_pool_count; ++j) {
-         if (glthread->name_pool[j] == names[i]) {
-            glthread->name_pool[j] = glthread->name_pool[--glthread->name_pool_count];
-            break;
-         }
-      }
       /* Its block went with the storage job: the driver owns it. */
       if (glthread->premap_name == names[i])
          glthread->premap_mem = NULL;
    }
 }
 
+/* WINK_ASYNC_NAMES (default on; "0" is the A/B): glGen* and glCreate* on a
+ * remote context's application thread, without a round trip.
+ *
+ * They return names, so each waited until the driver thread had executed
+ * everything queued: with Iris, glGenTextures five times a frame, 1-4 ms.
+ * Names are reserved ahead instead, 32 of a kind at a time, and more asked for
+ * without waiting when half are gone. A reserved glGen* name is one the
+ * application never saw; a reserved glCreate* name has its object already, as
+ * the driver's glCreate* made it.
+ *
+ * Only the core profile, but for buffers: elsewhere an application may use
+ * names it made up, and one of those could be a name reserved here. */
 struct glthread_names {
    GLsizei n;
+   enum glthread_name_kind kind;
    GLuint names[];
 };
+
+static bool
+glthread_async_names(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WINK_ASYNC_NAMES", true);
+   return enabled;
+}
 
 static void
 glthread_reserve_names_run(struct gl_context *ctx, void *data)
 {
    struct glthread_names *r = data;
-   CALL_GenBuffers(ctx->Dispatch.Current, (r->n, r->names));
+   struct _glapi_table *disp = ctx->Dispatch.Current;
+   switch (r->kind) {
+   case GLTHREAD_GEN_BUFFERS:
+      CALL_GenBuffers(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_GEN_TEXTURES:
+      CALL_GenTextures(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_GEN_VERTEX_ARRAYS:
+      CALL_GenVertexArrays(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_GEN_FRAMEBUFFERS:
+      CALL_GenFramebuffers(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_GEN_RENDERBUFFERS:
+      CALL_GenRenderbuffers(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_GEN_SAMPLERS:
+      CALL_GenSamplers(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_NEW_VERTEX_ARRAYS:
+      CALL_CreateVertexArrays(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_NEW_FRAMEBUFFERS:
+      CALL_CreateFramebuffers(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_NEW_SAMPLERS:
+      CALL_CreateSamplers(disp, (r->n, r->names));
+      break;
+   case GLTHREAD_NEW_TEXTURES_2D:
+      CALL_CreateTextures(disp, (GL_TEXTURE_2D, r->n, r->names));
+      break;
+   case GLTHREAD_NEW_TEXTURES_2D_ARRAY:
+      CALL_CreateTextures(disp, (GL_TEXTURE_2D_ARRAY, r->n, r->names));
+      break;
+   case GLTHREAD_NEW_TEXTURES_3D:
+      CALL_CreateTextures(disp, (GL_TEXTURE_3D, r->n, r->names));
+      break;
+   case GLTHREAD_NEW_TEXTURES_CUBE:
+      CALL_CreateTextures(disp, (GL_TEXTURE_CUBE_MAP, r->n, r->names));
+      break;
+   case GLTHREAD_NAME_KINDS:
+      break;
+   }
+}
+
+static bool
+glthread_names_ask(struct gl_context *ctx, enum glthread_name_kind kind)
+{
+   struct glthread_name_pool *pool = &ctx->GLThread.name_pools[kind];
+   /* Zeros where the driver thread fails: a name GL never gives. */
+   struct glthread_names *r =
+      calloc(1, sizeof(*r) + GLTHREAD_NAME_REFILL * sizeof(GLuint));
+   if (!r)
+      return false;
+   r->n = GLTHREAD_NAME_REFILL;
+   r->kind = kind;
+   util_queue_fence_init(&pool->refill_done);
+   pool->refill = r;
+   _mesa_glthread_call_async(ctx, glthread_reserve_names_run, r,
+                             &pool->refill_done);
+   ctx->GLThread.error_safe++;   /* n > 0 and a valid target raise none */
+   return true;
+}
+
+/* The names asked for, if they are there. There is room: they are asked for
+ * with at most half of the pool left. */
+static void
+glthread_names_collect(struct glthread_state *glthread,
+                       struct glthread_name_pool *pool, bool wait)
+{
+   if (!pool->refill)
+      return;
+   if (!util_queue_fence_is_signalled(&pool->refill_done)) {
+      if (!wait)
+         return;
+      const int64_t since = os_time_get_nano();
+      glthread->sync_why = "reserved names";
+      util_queue_fence_wait(&pool->refill_done);
+      glthread_remote_note_wait(glthread, since);
+   }
+   util_queue_fence_destroy(&pool->refill_done);
+   for (GLsizei i = 0; i < pool->refill->n; ++i)
+      if (pool->refill->names[i])
+         pool->names[pool->count++] = pool->refill->names[i];
+   free(pool->refill);
+   pool->refill = NULL;
+}
+
+static void
+glthread_names_free(struct glthread_state *glthread)
+{
+   for (unsigned i = 0; i < GLTHREAD_NAME_KINDS; ++i) {
+      struct glthread_name_pool *pool = &glthread->name_pools[i];
+      if (pool->refill)
+         util_queue_fence_destroy(&pool->refill_done);
+      free(pool->refill);
+      pool->refill = NULL;
+      pool->count = 0;
+   }
+}
+
+bool
+_mesa_glthread_remote_names(struct gl_context *ctx,
+                            enum glthread_name_kind kind, GLsizei n,
+                            GLuint *names)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   struct glthread_name_pool *pool = &glthread->name_pools[kind];
+   if (n <= 0 || n > GLTHREAD_NAME_REFILL || !names ||
+       glthread->inside_begin_end ||
+       u_thread_is_self(glthread->driver_thread) ||
+       (kind != GLTHREAD_GEN_BUFFERS &&
+        (!glthread_async_names() || ctx->API != API_OPENGL_CORE)))
+      return false;
+   glthread_names_collect(glthread, pool, false);
+   if (pool->count < (unsigned)n) {
+      if (!pool->refill && !glthread_names_ask(ctx, kind))
+         return false;
+      glthread_names_collect(glthread, pool, true);
+      if (pool->count < (unsigned)n)
+         return false;
+   }
+   /* The oldest first, so that names count up as an application's would. */
+   memcpy(names, pool->names, n * sizeof(GLuint));
+   pool->count -= n;
+   memmove(pool->names, pool->names + n, pool->count * sizeof(GLuint));
+   if (pool->count <= GLTHREAD_NAME_REFILL / 2 && !pool->refill)
+      glthread_names_ask(ctx, kind);
+   return true;
+}
+
+bool
+_mesa_glthread_remote_CreateTextures(struct gl_context *ctx, GLenum target,
+                                     GLsizei n, GLuint *names)
+{
+   enum glthread_name_kind kind;
+   switch (target) {
+   case GL_TEXTURE_2D:       kind = GLTHREAD_NEW_TEXTURES_2D; break;
+   case GL_TEXTURE_2D_ARRAY: kind = GLTHREAD_NEW_TEXTURES_2D_ARRAY; break;
+   case GL_TEXTURE_3D:       kind = GLTHREAD_NEW_TEXTURES_3D; break;
+   case GL_TEXTURE_CUBE_MAP: kind = GLTHREAD_NEW_TEXTURES_CUBE; break;
+   default:                  return false;
+   }
+   return _mesa_glthread_remote_names(ctx, kind, n, names);
+}
+
+/* A reserved name deleted before it was handed out is free again on the
+ * driver thread, which may give it out once more. */
+void
+_mesa_glthread_remote_forget_names(struct gl_context *ctx, uint32_t kinds,
+                                   GLsizei n, const GLuint *names)
+{
+   struct glthread_state *glthread = &ctx->GLThread;
+   if (!names)
+      return;
+   u_foreach_bit(kind, kinds) {
+      struct glthread_name_pool *pool = &glthread->name_pools[kind];
+      glthread_names_collect(glthread, pool, false);
+      for (GLsizei i = 0; i < n && pool->count; ++i) {
+         for (unsigned j = 0; j < pool->count; ++j) {
+            if (pool->names[j] == names[i]) {
+               pool->names[j] = pool->names[--pool->count];
+               break;
+            }
+         }
+      }
+   }
 }
 
 static void
@@ -1125,37 +1317,41 @@ _mesa_glthread_remote_CreateBuffers(struct gl_context *ctx, GLsizei n,
                                     GLuint *buffers)
 {
    struct glthread_state *glthread = &ctx->GLThread;
-   const unsigned cap = ARRAY_SIZE(glthread->name_pool);
-   if (!glthread_async_buffers() || n <= 0 || (unsigned)n > cap || !buffers)
+   if (!glthread_async_buffers() ||
+       !_mesa_glthread_remote_names(ctx, GLTHREAD_GEN_BUFFERS, n, buffers))
       return false;
-   if (glthread->name_pool_count < (unsigned)n) {
-      const unsigned want = cap - glthread->name_pool_count;
-      struct glthread_names *r = malloc(sizeof(*r) + want * sizeof(GLuint));
-      if (!r)
-         return false;
-      r->n = want;
-      glthread->sync_why = "CreateBuffers (64 names)";
-      _mesa_glthread_call(ctx, glthread_reserve_names_run, r);
-      memcpy(glthread->name_pool + glthread->name_pool_count, r->names,
-             want * sizeof(GLuint));
-      glthread->name_pool_count = cap;
-      free(r);
-      glthread->error_safe++;   /* GenBuffers with n > 0 raises none */
-   }
    struct glthread_names *c = malloc(sizeof(*c) + n * sizeof(GLuint));
    if (!c)
       return false;
    c->n = n;
-   for (GLsizei i = 0; i < n; ++i) {
-      const GLuint name = glthread->name_pool[--glthread->name_pool_count];
-      buffers[i] = name;
-      c->names[i] = name;
-      glthread_fresh_add(glthread, name);
-   }
+   memcpy(c->names, buffers, n * sizeof(GLuint));
+   for (GLsizei i = 0; i < n; ++i)
+      glthread_fresh_add(glthread, buffers[i]);
    _mesa_glthread_call_async(ctx, glthread_create_buffers_run, c, NULL);
    glthread->error_safe++;
    _mesa_glthread_remote_answers[2]++;
    return true;
+}
+
+/* Memory GL is likely to be out of only for something big: past 64 MiB, at
+ * four bytes a texel. */
+#define GLTHREAD_BIG_ALLOC (64ll << 20)
+
+void
+_mesa_glthread_remote_note_buffer(struct gl_context *ctx, int64_t size)
+{
+   if (size > GLTHREAD_BIG_ALLOC)
+      ctx->GLThread.big_alloc_queued = true;
+}
+
+void
+_mesa_glthread_remote_note_texture(struct gl_context *ctx, int64_t width,
+                                   int64_t height, int64_t depth)
+{
+   /* Past any size limit too: that is GL_INVALID_VALUE. */
+   if (width > 8192 || height > 8192 || depth > 2048 ||
+       width * height * depth > GLTHREAD_BIG_ALLOC / 4)
+      ctx->GLThread.big_alloc_queued = true;
 }
 
 struct glthread_buffer_storage {
@@ -1307,6 +1503,7 @@ _mesa_glthread_remote_BufferStorage(struct gl_context *ctx,
                        glthread->CurrentArrayBufferName : 0;
    /* Taken whichever way the call goes: after it the name may have storage. */
    const bool fresh = name && glthread_fresh_take(glthread, name);
+   _mesa_glthread_remote_note_buffer(ctx, size);
    if (!glthread_async_buffers() || size <= 0 ||
        (data && size > (16 << 20)))
       return false;

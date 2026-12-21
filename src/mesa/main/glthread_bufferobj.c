@@ -317,7 +317,7 @@ _mesa_glthread_DeleteBuffers(struct gl_context *ctx, GLsizei n,
 
 #if MESA_GLTHREAD_REMOTE
    if (glthread->remote)
-      _mesa_glthread_remote_forget_names(ctx, n, buffers);
+      _mesa_glthread_remote_forget_buffers(ctx, n, buffers);
 #endif
 
    for (unsigned i = 0; i < n; i++) {
@@ -486,6 +486,11 @@ _mesa_marshal_BufferData_merged(GLuint target_or_name, GLsizeiptr size,
                        target_or_name == GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD;
    bool copy_data = data && !external_mem;
    size_t cmd_size = sizeof(struct marshal_cmd_BufferData) + (copy_data ? size : 0);
+
+#if MESA_GLTHREAD_REMOTE
+   if (GLTHREAD_IS_REMOTE(ctx))
+      _mesa_glthread_remote_note_buffer(ctx, size);
+#endif
 
    if (unlikely(size < 0 || size > INT_MAX || cmd_size > MARSHAL_MAX_CMD_SIZE ||
                 (named && target_or_name == 0))) {

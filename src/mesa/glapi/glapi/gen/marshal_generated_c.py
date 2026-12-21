@@ -24,6 +24,7 @@ import contextlib
 import gl_XML
 import license
 import marshal_XML
+import re
 import sys
 import collections
 import apiexec
@@ -64,6 +65,32 @@ def indent(delta = 3):
     current_indent += delta
     yield
     current_indent -= delta
+
+
+# glthread.c, WINK_ASYNC_NAMES: what hands out reserved names, and what may
+# delete one.
+remote_names = {
+    'GenTextures': 'GLTHREAD_GEN_TEXTURES',
+    'GenVertexArrays': 'GLTHREAD_GEN_VERTEX_ARRAYS',
+    'GenFramebuffers': 'GLTHREAD_GEN_FRAMEBUFFERS',
+    'GenRenderbuffers': 'GLTHREAD_GEN_RENDERBUFFERS',
+    'GenSamplers': 'GLTHREAD_GEN_SAMPLERS',
+    'CreateVertexArrays': 'GLTHREAD_NEW_VERTEX_ARRAYS',
+    'CreateFramebuffers': 'GLTHREAD_NEW_FRAMEBUFFERS',
+    'CreateSamplers': 'GLTHREAD_NEW_SAMPLERS',
+}
+remote_deletes = {
+    'DeleteTextures': ['GEN_TEXTURES', 'NEW_TEXTURES_2D', 'NEW_TEXTURES_2D_ARRAY',
+                       'NEW_TEXTURES_3D', 'NEW_TEXTURES_CUBE'],
+    'DeleteVertexArrays': ['GEN_VERTEX_ARRAYS', 'NEW_VERTEX_ARRAYS'],
+    'DeleteFramebuffers': ['GEN_FRAMEBUFFERS', 'NEW_FRAMEBUFFERS'],
+    'DeleteRenderbuffers': ['GEN_RENDERBUFFERS'],
+    'DeleteSamplers': ['GEN_SAMPLERS', 'NEW_SAMPLERS'],
+}
+# What makes storage, for WINK_GETERROR_NOWAIT.
+remote_storage = re.compile(
+    r'(Compressed)?(Multi)?Tex(ture)?(Image|Storage)[123]D(Multisample)?(EXT)?$|'
+    r'(Named)?RenderbufferStorage(Multisample)?(EXT)?$')
 
 
 class PrintCode(gl_XML.gl_print_base):
@@ -120,6 +147,18 @@ class PrintCode(gl_XML.gl_print_base):
                     out('if (_mesa_glthread_remote_GetError(ctx, &r))')
                     out('   return r;')
                 out('}')
+            # WINK_ASYNC_NAMES (glthread.c).
+            if func.name in remote_names:
+                out('if (_mesa_glthread_remote_names(ctx, {0}, {1})) {{'.format(
+                    remote_names[func.name], args))
+                with indent():
+                    if func.marshal_call_after:
+                        out(func.marshal_call_after)
+                    out('return;')
+                out('}')
+            if func.name == 'CreateTextures':
+                out('if (_mesa_glthread_remote_CreateTextures(ctx, {0}))'.format(args))
+                out('   return;')
             if func.name == 'CreateBuffers':
                 out('if (_mesa_glthread_remote_CreateBuffers(ctx, {0}))'.format(args))
                 out('   return;')
@@ -128,7 +167,7 @@ class PrintCode(gl_XML.gl_print_base):
                     args, 'true' if func.name == 'NamedBufferStorage' else 'false'))
                 out('   return;')
             if func.name == 'NamedBufferStorageEXT':
-                out('_mesa_glthread_remote_forget_names(ctx, 1, &buffer);')
+                out('_mesa_glthread_remote_forget_buffers(ctx, 1, &buffer);')
             # WINK_ASYNC_MAP (glthread.c).
             if func.name == 'MapNamedBufferRange':
                 out('{')
@@ -159,6 +198,28 @@ class PrintCode(gl_XML.gl_print_base):
                 if func.marshal_call_after:
                     out(func.marshal_call_after)
                 out('return;')
+        out('}')
+        out('#endif')
+
+    def print_remote_notes(self, func):
+        # Ahead of the call itself, however it goes to the driver thread.
+        notes = []
+        params = [p.name for p in func.parameterIterator() if not p.is_padding]
+        if func.name in remote_deletes:
+            notes.append('_mesa_glthread_remote_forget_names(ctx, {0}, {1}, {2});'.format(
+                ' | '.join('BITFIELD_BIT(GLTHREAD_{0})'.format(k)
+                           for k in remote_deletes[func.name]),
+                params[0], params[1]))
+        if remote_storage.match(func.name):
+            notes.append('_mesa_glthread_remote_note_texture(ctx, {0});'.format(
+                ', '.join(p if p in params else '1' for p in ('width', 'height', 'depth'))))
+        if not notes:
+            return
+        out('#if MESA_GLTHREAD_REMOTE')
+        out('if (unlikely(ctx->GLThread.remote)) {')
+        with indent():
+            for n in notes:
+                out(n)
         out('}')
         out('#endif')
 
@@ -214,6 +275,7 @@ class PrintCode(gl_XML.gl_print_base):
             out('GET_CURRENT_CONTEXT(ctx);')
             if func.marshal_call_before:
                 out(func.marshal_call_before);
+            self.print_remote_notes(func)
             self.print_remote_call(func)
             out('_mesa_glthread_finish_before(ctx, "{0}");'.format(func.name))
             self.print_call(func)
@@ -391,6 +453,7 @@ class PrintCode(gl_XML.gl_print_base):
             out('GET_CURRENT_CONTEXT(ctx);')
             if func.marshal_call_before:
                 out(func.marshal_call_before);
+            self.print_remote_notes(func)
 
             if func.packed_fixed_params:
                 if func.packed_param_size > 0:

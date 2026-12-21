@@ -345,6 +345,11 @@ _mesa_marshal_GetIntegerv(GLenum pname, GLint *p)
    case GL_VERTEX_ARRAY_BINDING:
       *p = ctx->GLThread.CurrentVAO->Name;
       return;
+   case GL_MAX_DRAW_BUFFERS:
+      if (ctx->API != API_OPENGL_CORE)
+         break;
+      *p = ctx->Const.MaxDrawBuffers;
+      return;
    case GL_FOG:
    case GL_FOG_MODE:
       if (glthread_fog_ready(ctx)) {

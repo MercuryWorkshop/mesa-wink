@@ -15,6 +15,8 @@
       printErr: (s) => { log.push(s); console.warn(s); },
       canvas: document.getElementById('canvas'),
       winkSmokeDone: (rc) => done(rc),
+      // ?NAME=value sets an environment variable.
+      preRun: [(m) => Object.assign(m.ENV, Object.fromEntries(new URLSearchParams(location.search)))],
     });
     // No promising wrapper here: nothing the page calls suspends. wink wraps
     // its own main-thread runner.

@@ -35,7 +35,7 @@ fi
   ${extra[@]+"${extra[@]}"} \
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createWinkSmoke \
   -sENVIRONMENT=web,worker --no-entry \
-  -sEXPORTED_FUNCTIONS=$exports -sEXPORTED_RUNTIME_METHODS=HEAPU8 \
+  -sEXPORTED_FUNCTIONS=$exports -sEXPORTED_RUNTIME_METHODS=HEAPU8,ENV \
   -sINITIAL_MEMORY=64MB -sASSERTIONS=1 --profiling-funcs \
   -o "$out/wink-smoke.js"
 cp "$HERE/smoke.html" "$out/index.html"

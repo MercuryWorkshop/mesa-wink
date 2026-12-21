@@ -110,6 +110,20 @@ note(const char *fmt, ...)
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
    X(void, Enable, (GLenum))                                                   \
    X(void, Disable, (GLenum))                                                  \
+   X(void, CreateTextures, (GLenum, GLsizei, GLuint *))                          \
+   X(void, CreateFramebuffers, (GLsizei, GLuint *))                              \
+   X(void, CreateVertexArrays, (GLsizei, GLuint *))                              \
+   X(void, CreateSamplers, (GLsizei, GLuint *))                                  \
+   X(void, CreateBuffers, (GLsizei, GLuint *))                                   \
+   X(void, GenSamplers, (GLsizei, GLuint *))                                     \
+   X(void, GenRenderbuffers, (GLsizei, GLuint *))                                \
+   X(void, DeleteSamplers, (GLsizei, const GLuint *))                            \
+   X(void, DeleteRenderbuffers, (GLsizei, const GLuint *))                       \
+   X(GLboolean, IsTexture, (GLuint))                                             \
+   X(GLboolean, IsFramebuffer, (GLuint))                                         \
+   X(GLboolean, IsVertexArray, (GLuint))                                         \
+   X(GLboolean, IsSampler, (GLuint))                                             \
+   X(GLboolean, IsBuffer, (GLuint))                                              \
    X(void, GenTextures, (GLsizei, GLuint *))                                     \
    X(void, BindTexture, (GLenum, GLuint))                                        \
    X(void, ActiveTexture, (GLenum))                                             \
@@ -1104,6 +1118,90 @@ buffer_read_sources(void)
    p_glDeleteProgram(prog);
    p_glDeleteShader(shader);
    p_glDeleteBuffers(3, buffers);
+}
+
+/* Names from glGen* and glCreate* of each kind, few and many at a time, with
+ * some deleted in between and some deleted that were never given: each name in
+ * use once, and only glCreate*'s with an object. */
+static void
+object_names(void)
+{
+   if (!p_glCreateTextures) {
+      note("object names: no direct state access, skipped");
+      return;
+   }
+#define NAMES(gen, create, del, is)                                          \
+   {                                                                         \
+      GLuint live[600] = {0};                                                \
+      unsigned n = 0, bad = 0;                                               \
+      for (unsigned round = 0; round < 30; ++round) {                        \
+         const GLsizei want = round % 7 == 6 ? 40 : 1 + round % 5;           \
+         GLuint made[2][40];                                                 \
+         gen(want, made[0]);                                                 \
+         create(want, made[1]);                                              \
+         for (unsigned k = 0; k < 2; ++k) {                                  \
+            for (GLsizei i = 0; i < want; ++i) {                             \
+               bad += !made[k][i];                                           \
+               for (unsigned j = 0; j < n; ++j)                              \
+                  bad += live[j] == made[k][i];                              \
+               live[n++] = made[k][i];                                       \
+            }                                                                \
+         }                                                                   \
+         bad += is(made[0][0]) != GL_FALSE;                                  \
+         bad += is(made[1][0]) != GL_TRUE;                                   \
+         if (round % 3 == 2) {                                               \
+            del(2, live + n - 2);                                            \
+            n -= 2;                                                          \
+            /* the next ones, reserved or not */                             \
+            GLuint next[8];                                                  \
+            unsigned others = 0;                                             \
+            for (GLuint i = 1; i <= 8; ++i) {                                \
+               bool mine = false;                                            \
+               for (unsigned j = 0; j < n; ++j)                              \
+                  mine |= live[j] == live[n - 1] + i;                        \
+               if (!mine)                                                    \
+                  next[others++] = live[n - 1] + i;                          \
+            }                                                                \
+            del(others, next);                                               \
+         }                                                                   \
+      }                                                                      \
+      CHECK(!bad, "object names: %u wrong from " #gen " and " #create, bad);  \
+      del(n, live);                                                          \
+   }
+#define CREATE_2D(n, names) p_glCreateTextures(GL_TEXTURE_2D, n, names)
+#define CREATE_CUBE(n, names) p_glCreateTextures(GL_TEXTURE_CUBE_MAP, n, names)
+   NAMES(p_glGenTextures, CREATE_2D, p_glDeleteTextures, p_glIsTexture)
+   NAMES(p_glGenTextures, CREATE_CUBE, p_glDeleteTextures, p_glIsTexture)
+   NAMES(p_glGenFramebuffers, p_glCreateFramebuffers, p_glDeleteFramebuffers,
+         p_glIsFramebuffer)
+   NAMES(p_glGenVertexArrays, p_glCreateVertexArrays, p_glDeleteVertexArrays,
+         p_glIsVertexArray)
+   NAMES(p_glGenBuffers, p_glCreateBuffers, p_glDeleteBuffers, p_glIsBuffer)
+#undef NAMES
+   /* glGenSamplers' names have objects already. */
+   GLuint samplers[100], textures[2];
+   for (unsigned i = 0; i < 50; ++i) {
+      p_glGenSamplers(1, samplers + 2 * i);
+      p_glCreateSamplers(1, samplers + 2 * i + 1);
+   }
+   unsigned bad = 0;
+   for (unsigned i = 0; i < 100; ++i) {
+      bad += !p_glIsSampler(samplers[i]);
+      for (unsigned j = 0; j < i; ++j)
+         bad += samplers[i] == samplers[j];
+   }
+   CHECK(!bad, "object names: %u wrong samplers", bad);
+   p_glDeleteSamplers(100, samplers);
+   /* Each its own kind of texture. */
+   p_glCreateTextures(GL_TEXTURE_2D, 1, textures);
+   p_glCreateTextures(GL_TEXTURE_CUBE_MAP, 1, textures + 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glBindTexture(GL_TEXTURE_CUBE_MAP, textures[1]);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+   p_glDeleteTextures(2, textures);
+   GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR, "object names: GL error 0x%x", err);
 }
 
 /* GL's provoking vertex is the last of a triangle and WGSL's the first: the
@@ -2756,6 +2854,7 @@ exercise(const char *label, int api, wink_surface *surface)
       buffer_read_sources();
       large_buffers();
       flat_varyings();
+      object_names();
    }
 
    p_glBindVertexArray(0);

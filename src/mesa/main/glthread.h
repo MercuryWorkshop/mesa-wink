@@ -221,6 +221,36 @@ typedef enum {
    M_NUM_MATRIX_STACKS,
 } gl_matrix_index;
 
+#if MESA_GLTHREAD_REMOTE
+/* What _mesa_glthread_remote_names has names of: glGen*'s, then glCreate*'s,
+ * whose objects exist already. */
+enum glthread_name_kind {
+   GLTHREAD_GEN_BUFFERS,
+   GLTHREAD_GEN_TEXTURES,
+   GLTHREAD_GEN_VERTEX_ARRAYS,
+   GLTHREAD_GEN_FRAMEBUFFERS,
+   GLTHREAD_GEN_RENDERBUFFERS,
+   GLTHREAD_GEN_SAMPLERS,
+   GLTHREAD_NEW_VERTEX_ARRAYS,
+   GLTHREAD_NEW_FRAMEBUFFERS,
+   GLTHREAD_NEW_SAMPLERS,
+   GLTHREAD_NEW_TEXTURES_2D,
+   GLTHREAD_NEW_TEXTURES_2D_ARRAY,
+   GLTHREAD_NEW_TEXTURES_3D,
+   GLTHREAD_NEW_TEXTURES_CUBE,
+   GLTHREAD_NAME_KINDS,
+};
+
+#define GLTHREAD_NAME_REFILL 32
+struct glthread_name_pool {
+   GLuint names[2 * GLTHREAD_NAME_REFILL];
+   unsigned count;
+   /* The next names, once `refill_done`; NULL when none were asked for. */
+   struct glthread_names *refill;
+   struct util_queue_fence refill_done;
+};
+#endif
+
 struct glthread_state
 {
    /** Multithreaded queue. */
@@ -253,11 +283,14 @@ struct glthread_state
     * driver thread so far; that count when the driver thread last answered
     * GetError; and how many queued since are known to raise no error. */
    uint32_t cmd_seq, error_seq, error_safe;
-   /* WINK_ASYNC_BUFFERS (glthread.c): buffer names glGenBuffers reserved on the
-    * driver thread, not yet handed out; and names CreateBuffers handed out that
-    * have had no storage yet. */
-   GLuint name_pool[64];
-   unsigned name_pool_count;
+   /* WINK_GETERROR_NOWAIT (glthread.c): something big enough to run out of
+    * memory was queued since the driver thread last answered GetError. */
+   bool big_alloc_queued;
+   /* WINK_ASYNC_NAMES (glthread.c): names reserved on the driver thread, not
+    * yet handed out. */
+   struct glthread_name_pool name_pools[GLTHREAD_NAME_KINDS];
+   /* WINK_ASYNC_BUFFERS (glthread.c): names CreateBuffers handed out that have
+    * had no storage yet. */
    GLuint fresh_names[16];
    unsigned fresh_count;
    /* WINK_ASYNC_MAP (glthread.c): the buffer whose storage was queued last
@@ -439,8 +472,22 @@ bool _mesa_glthread_remote_BufferStorage(struct gl_context *ctx,
                                          GLuint target_or_name, GLsizeiptr size,
                                          const GLvoid *data, GLbitfield flags,
                                          bool named);
-void _mesa_glthread_remote_forget_names(struct gl_context *ctx, GLsizei n,
-                                        const GLuint *names);
+void _mesa_glthread_remote_forget_buffers(struct gl_context *ctx, GLsizei n,
+                                          const GLuint *names);
+/* WINK_ASYNC_NAMES (glthread.c): glGen* and glCreate* from names reserved on
+ * the driver thread, false to ask it; and glDelete*, for the kinds in `kinds`,
+ * of names that may still be among them. */
+bool _mesa_glthread_remote_names(struct gl_context *ctx,
+                                 enum glthread_name_kind kind, GLsizei n,
+                                 GLuint *names);
+bool _mesa_glthread_remote_CreateTextures(struct gl_context *ctx, GLenum target,
+                                          GLsizei n, GLuint *names);
+void _mesa_glthread_remote_forget_names(struct gl_context *ctx, uint32_t kinds,
+                                        GLsizei n, const GLuint *names);
+/* WINK_GETERROR_NOWAIT: storage of this size is about to be queued. */
+void _mesa_glthread_remote_note_texture(struct gl_context *ctx, int64_t width,
+                                        int64_t height, int64_t depth);
+void _mesa_glthread_remote_note_buffer(struct gl_context *ctx, int64_t size);
 bool _mesa_glthread_remote_MapNamedBufferRange(struct gl_context *ctx,
                                                GLuint buffer, GLintptr offset,
                                                GLsizeiptr length,
