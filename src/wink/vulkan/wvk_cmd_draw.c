@@ -1066,15 +1066,151 @@ struct wvk_bound_state {
    /* The last draw's pipeline layout. */
    struct wvk_layout *graphics_layout;
 
-   /* Of the current pass: what is set on it. */
-   uint32_t pass_serial;
-   WGPURenderPipeline pipeline;
+   /* Whether the draw's viewport is of positive height. */
    bool pipeline_flipped;
 };
+
+/* What the current pass has set on it. The replay's and not the bound
+ * state's, which vk_meta puts back in the middle of a pass. */
+struct wvk_emitted {
+   /* The pass (rendering.serial) it is of. */
+   uint32_t serial;
+   WGPURenderPipeline pipeline;
+   /* Referenced: a group made for one draw is released after it, and
+    * another could be where it was. */
+   struct {
+      WGPUBindGroup group;
+      uint32_t offset_count;
+      uint32_t offsets[WVK_MAX_DYNAMIC];
+   } groups[WVK_MAX_GROUPS];
+   struct {
+      WGPUBuffer buffer;
+      uint64_t offset, size;
+   } vb[MESA_VK_MAX_VERTEX_BINDINGS], ib;
+   WGPUIndexFormat index_format;
+   bool viewport_valid, scissor_valid, blend_valid, stencil_valid;
+   float viewport[6];
+   uint32_t scissor[4];
+   WGPUColor blend;
+   uint32_t stencil;
+};
+
+static void
+forget_emitted(struct wvk_emitted *e)
+{
+   for (uint32_t g = 0; g < WVK_MAX_GROUPS; ++g) {
+      if (e->groups[g].group)
+         wgpuBindGroupRelease(e->groups[g].group);
+   }
+   memset(e, 0, sizeof(*e));
+}
+
+static void
+emit_pipeline(struct wvk_replay *replay, WGPURenderPipeline pipeline)
+{
+   if (replay->emitted->pipeline == pipeline) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   replay->emitted->pipeline = pipeline;
+   wvk_count(WVK_CENSUS_SET_PIPELINE, 1);
+   wgpuRenderPassEncoderSetPipeline(replay->pass, pipeline);
+}
+
+static void
+emit_bind_group(struct wvk_replay *replay, uint32_t g, WGPUBindGroup group, uint32_t offset_count,
+                const uint32_t *offsets)
+{
+   struct wvk_emitted *e = replay->emitted;
+   if (e->groups[g].group == group && e->groups[g].offset_count == offset_count &&
+       !memcmp(e->groups[g].offsets, offsets, offset_count * sizeof(*offsets))) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   wgpuBindGroupAddRef(group);
+   if (e->groups[g].group)
+      wgpuBindGroupRelease(e->groups[g].group);
+   e->groups[g].group = group;
+   e->groups[g].offset_count = offset_count;
+   memcpy(e->groups[g].offsets, offsets, offset_count * sizeof(*offsets));
+   wvk_count(WVK_CENSUS_SET_BIND_GROUP, 1);
+   wgpuRenderPassEncoderSetBindGroup(replay->pass, g, group, offset_count, offsets);
+}
+
+static void
+emit_vertex_buffer(struct wvk_replay *replay, uint32_t slot, WGPUBuffer buffer, uint64_t offset, uint64_t size)
+{
+   struct wvk_emitted *e = replay->emitted;
+   if (e->vb[slot].buffer == buffer && e->vb[slot].offset == offset && e->vb[slot].size == size) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   e->vb[slot].buffer = buffer;
+   e->vb[slot].offset = offset;
+   e->vb[slot].size = size;
+   wvk_count(WVK_CENSUS_SET_VERTEX_BUFFER, 1);
+   wgpuRenderPassEncoderSetVertexBuffer(replay->pass, slot, buffer, offset, size);
+}
+
+static void
+emit_index_buffer(struct wvk_replay *replay, WGPUBuffer buffer, WGPUIndexFormat format, uint64_t offset,
+                  uint64_t size)
+{
+   struct wvk_emitted *e = replay->emitted;
+   if (e->ib.buffer == buffer && e->index_format == format && e->ib.offset == offset && e->ib.size == size) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   e->ib.buffer = buffer;
+   e->ib.offset = offset;
+   e->ib.size = size;
+   e->index_format = format;
+   wvk_count(WVK_CENSUS_SET_INDEX_BUFFER, 1);
+   wgpuRenderPassEncoderSetIndexBuffer(replay->pass, buffer, format, offset, size);
+}
+
+/* Whether a value of the pass's is to be set, and noted as set. */
+static bool
+emits(bool *valid, void *emitted, const void *value, size_t size)
+{
+   if (*valid && !memcmp(emitted, value, size)) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return false;
+   }
+   *valid = true;
+   memcpy(emitted, value, size);
+   wvk_count(WVK_CENSUS_SET_OTHER, 1);
+   return true;
+}
+
+PUBLIC uint64_t wvk_census[WVK_CENSUS_COUNT];
+
+/* A line of what the replays did a frame, of `frames`, and none of it
+ * counted any more. */
+PUBLIC void wvk_census_line(char *line, size_t size, uint32_t frames);
+
+void
+wvk_census_line(char *line, size_t size, uint32_t frames)
+{
+   double n[WVK_CENSUS_COUNT];
+   for (uint32_t i = 0; i < WVK_CENSUS_COUNT; ++i)
+      n[i] = __atomic_exchange_n(&wvk_census[i], 0, __ATOMIC_RELAXED) / (double)MAX2(frames, 1);
+   snprintf(line, size,
+            "%.1f submits replayed in %.2f ms, %.1f passes, %.1f draws and %.1f repeated; set: %.1f pipelines, "
+            "%.1f bind groups, %.1f vertex buffers, %.1f index buffers, %.1f others, %.1f kept; made: %.1f bind "
+            "groups, %.2f pipelines; %.1f uploads of %.1f KiB, %.1f KiB of push data, %.1f readbacks",
+            n[WVK_CENSUS_SUBMITS], n[WVK_CENSUS_REPLAY_US] / 1e3, n[WVK_CENSUS_PASSES], n[WVK_CENSUS_DRAWS],
+            n[WVK_CENSUS_REPEATED_DRAWS], n[WVK_CENSUS_SET_PIPELINE], n[WVK_CENSUS_SET_BIND_GROUP],
+            n[WVK_CENSUS_SET_VERTEX_BUFFER], n[WVK_CENSUS_SET_INDEX_BUFFER], n[WVK_CENSUS_SET_OTHER],
+            n[WVK_CENSUS_KEPT], n[WVK_CENSUS_BIND_GROUPS_MADE], n[WVK_CENSUS_PIPELINES_MADE], n[WVK_CENSUS_UPLOADS],
+            n[WVK_CENSUS_UPLOAD_BYTES] / 1024, n[WVK_CENSUS_PUSH_BYTES] / 1024, n[WVK_CENSUS_READBACKS]);
+}
 
 void
 wvk_replay_reset_state(struct wvk_replay *replay)
 {
+   if (!replay->emitted)
+      replay->emitted = calloc(1, sizeof(*replay->emitted));
    if (!replay->state)
       replay->state = calloc(1, sizeof(*replay->state));
    else
@@ -1120,13 +1256,10 @@ wvk_replay_copy_saved_state(const void *saved)
 void
 wvk_replay_restore_state(struct wvk_replay *replay, void *saved)
 {
-   struct wvk_bound_state *st = replay->state;
    if (saved) {
-      *st = *(struct wvk_bound_state *)saved;
+      *replay->state = *(struct wvk_bound_state *)saved;
       free(saved);
    }
-   /* The pass saw other pipelines meanwhile. */
-   st->pipeline = NULL;
 }
 
 void
@@ -1143,6 +1276,10 @@ wvk_replay_finish_state(struct wvk_device *dev, struct wvk_replay *replay)
    util_dynarray_fini(&replay->push_buffers);
    free(replay->state);
    replay->state = NULL;
+   if (replay->emitted)
+      forget_emitted(replay->emitted);
+   free(replay->emitted);
+   replay->emitted = NULL;
 }
 
 void
@@ -1150,6 +1287,7 @@ wvk_replay_upload_push_constants(struct wvk_device *dev, struct wvk_replay *repl
 {
    const uint64_t size = replay->push_data.size;
    const uint8_t *data = util_dynarray_begin(&replay->push_data);
+   wvk_count(WVK_CENSUS_PUSH_BYTES, size);
    if (size && dev->push_buffer)
       wgpuQueueWriteBuffer(dev->queue.wgpu, dev->push_buffer, 0, data, MIN2(size, dev->push_buffer_size));
    /* Destroyed after the submit (wvk_replay_finish_state). */
@@ -1764,6 +1902,7 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
                 uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay)
 {
    const struct wvk_physical_device *pdev = wvk_device_physical(dev);
+   wvk_count(WVK_CENSUS_BIND_GROUPS_MADE, 1);
    WGPUBindGroupEntry *entries = calloc(MAX2(bgl->count, 1), sizeof(*entries));
    if (!entries)
       return NULL;
@@ -2555,7 +2694,7 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
          }
       }
       if (pass)
-         wgpuRenderPassEncoderSetBindGroup(pass, g, bg, offset_count, offsets);
+         emit_bind_group(replay, g, bg, offset_count, offsets);
       else
          wgpuComputePassEncoderSetBindGroup(compute, g, bg, offset_count, offsets);
       if (reads_copies)
@@ -2779,6 +2918,7 @@ get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool ind
       free(key);
       return NULL;
    }
+   wvk_count(WVK_CENSUS_PIPELINES_MADE, 1);
    _mesa_hash_table_insert(dev->render_pipelines, key, key);
    simple_mtx_unlock(&dev->cache_lock);
    return key;
@@ -2801,6 +2941,7 @@ set_viewport_scissor(struct wvk_cmd_buffer *cmd, WGPURenderPassEncoder pass)
    struct wvk_bound_state *st = cmd->replay->state;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const VkExtent2D extent = cmd->replay->rendering.extent;
+   struct wvk_emitted *e = cmd->replay->emitted;
    /* The draw's viewport, of those a vertex shader chooses among. */
    const uint32_t index = cmd->replay->draw_viewport;
    if (memcmp(st->push + WVK_DRIVER_VIEWPORT, &index, 4)) {
@@ -2877,7 +3018,9 @@ set_viewport_scissor(struct wvk_cmd_buffer *cmd, WGPURenderPassEncoder pass)
          memcpy(st->push + WVK_DRIVER_DEPTH_OFFSET, depth, sizeof(depth));
          st->push_offset = UINT32_MAX;
       }
-      wgpuRenderPassEncoderSetViewport(pass, x0, y0, x1 - x0, y1 - y0, range_min, range_max);
+      const float set[6] = { x0, y0, x1 - x0, y1 - y0, range_min, range_max };
+      if (emits(&e->viewport_valid, e->viewport, set, sizeof(set)))
+         wgpuRenderPassEncoderSetViewport(pass, set[0], set[1], set[2], set[3], set[4], set[5]);
    }
    if (dyn->vp.scissor_count) {
       const VkRect2D s = dyn->vp.scissors[MIN2(index, dyn->vp.scissor_count - 1)];
@@ -2885,8 +3028,9 @@ set_viewport_scissor(struct wvk_cmd_buffer *cmd, WGPURenderPassEncoder pass)
       const int64_t y0 = CLAMP((int64_t)s.offset.y, 0, (int64_t)extent.height);
       const int64_t x1 = CLAMP((int64_t)s.offset.x + s.extent.width, 0, (int64_t)extent.width);
       const int64_t y1 = CLAMP((int64_t)s.offset.y + s.extent.height, 0, (int64_t)extent.height);
-      wgpuRenderPassEncoderSetScissorRect(pass, (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0),
-                                          (uint32_t)(y1 - y0));
+      const uint32_t set[4] = { (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) };
+      if (emits(&e->scissor_valid, e->scissor, set, sizeof(set)))
+         wgpuRenderPassEncoderSetScissorRect(pass, set[0], set[1], set[2], set[3]);
    }
 }
 
@@ -3257,14 +3401,15 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    if (!pass)
       return false;
 
-   if (st->pass_serial != replay->rendering.serial) {
-      st->pass_serial = replay->rendering.serial;
-      st->pipeline = NULL;
+   struct wvk_emitted *e = replay->emitted;
+   if (!e)
+      return false;
+   if (e->serial != replay->rendering.serial) {
+      forget_emitted(e);
+      e->serial = replay->rendering.serial;
+      wvk_count(WVK_CENSUS_PASSES, 1);
    }
-   if (st->pipeline != p->pipeline) {
-      wgpuRenderPassEncoderSetPipeline(pass, p->pipeline);
-      st->pipeline = p->pipeline;
-   }
+   emit_pipeline(replay, p->pipeline);
    st->pipeline_flipped = !(dyn->vp.viewport_count && dyn->vp.viewports[0].height < 0);
    /* Before the bind groups: they write the driver's data among the push
     * constants. */
@@ -3282,23 +3427,26 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
       const struct wvk_bound_buffer *vb = &st->vb[p->key.vb_bindings[slot]];
       const uint64_t start = p->key.vb_offsets[slot];
       if (!vb->buffer || start >= vb->size) {
-         wgpuRenderPassEncoderSetVertexBuffer(pass, slot, dev->null_buffer, 0, WGPU_WHOLE_SIZE);
+         emit_vertex_buffer(replay, slot, dev->null_buffer, 0, WGPU_WHOLE_SIZE);
          continue;
       }
-      wgpuRenderPassEncoderSetVertexBuffer(pass, slot, vb->buffer, vb->offset + start, vb->size - start);
+      emit_vertex_buffer(replay, slot, vb->buffer, vb->offset + start, vb->size - start);
       wvk_replay_read(replay, vb->mem, vb->offset, vb->size);
    }
    if (indexed) {
       const struct wvk_bound_buffer *ib = &st->ib;
       if (!ib->buffer)
          return false;
-      wgpuRenderPassEncoderSetIndexBuffer(pass, ib->buffer, index_format(st->index_type),
-                                          ib->offset, ib->size);
+      emit_index_buffer(replay, ib->buffer, index_format(st->index_type), ib->offset, ib->size);
       wvk_replay_read(replay, ib->mem, ib->offset, ib->size);
    }
 
-   wgpuRenderPassEncoderSetBlendConstant(pass, &blend);
-   wgpuRenderPassEncoderSetStencilReference(pass, draw_stencil_face(replay, dyn)->reference);
+   if (emits(&e->blend_valid, &e->blend, &blend, sizeof(blend)))
+      wgpuRenderPassEncoderSetBlendConstant(pass, &blend);
+   const uint32_t stencil = draw_stencil_face(replay, dyn)->reference;
+   if (emits(&e->stencil_valid, &e->stencil, &stencil, sizeof(stencil)))
+      wgpuRenderPassEncoderSetStencilReference(pass, stencil);
+   wvk_count(WVK_CENSUS_DRAWS, 1);
    if (replay->precise_view && !replay->query_held)
       replay->precise_dirty = true;
    return true;

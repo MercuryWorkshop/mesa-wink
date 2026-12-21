@@ -16,6 +16,7 @@
 #include "wvk_cmd_buffer.h"
 #include "wvk_image.h"
 
+#include "util/os_time.h"
 #include "vk_framebuffer.h"
 #include "vk_render_pass.h"
 
@@ -491,6 +492,7 @@ wvk_cmd_buffers_submit(struct wvk_device *dev, struct wvk_queue *queue,
                        struct vk_command_buffer *const *cmds, uint32_t count, uint64_t serial)
 {
    struct wvk_cmd_buffer *rcmd = dev->replay_cmd;
+   const uint64_t began = os_time_get_nano();
    struct wvk_replay replay;
    memset(&replay, 0, sizeof(replay));
    util_dynarray_init(&replay.reads, NULL);
@@ -568,6 +570,8 @@ wvk_cmd_buffers_submit(struct wvk_device *dev, struct wvk_queue *queue,
       const struct wvk_mem_range *r = util_dynarray_element(&replay.reads, struct wvk_mem_range, i);
       if (wvk_queue_range_pending(queue, r->mem, r->offset, r->size))
          continue;
+      wvk_count(WVK_CENSUS_UPLOADS, 1);
+      wvk_count(WVK_CENSUS_UPLOAD_BYTES, r->size);
       wgpuQueueWriteBuffer(queue->wgpu, r->mem->buffer, r->offset,
                            (const uint8_t *)r->mem->host + r->offset, r->size);
    }
@@ -598,6 +602,9 @@ wvk_cmd_buffers_submit(struct wvk_device *dev, struct wvk_queue *queue,
    wvk_replay_free_meta_memory(dev, &replay);
    wvk_replay_finish_queries(&replay);
    wvk_device_replay_end(dev);
+   wvk_count(WVK_CENSUS_SUBMITS, 1);
+   wvk_count(WVK_CENSUS_READBACKS, readback_count);
+   wvk_count(WVK_CENSUS_REPLAY_US, (os_time_get_nano() - began) / 1000);
    return VK_SUCCESS;
 }
 

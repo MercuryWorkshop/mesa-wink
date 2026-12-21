@@ -1910,8 +1910,10 @@ wink_vk_async_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentI
 /* WINK_VK_CENSUS=1: every 240 presents, which entrypoints still waited for
  * the main thread, a frame, and how many submits and presents did not; and
  * how long the worker slept waiting for the GPU (wvk_sync.c), which a submit
- * reaches only once main has heard wgpuQueueOnSubmittedWorkDone. */
+ * reaches only once main has heard wgpuQueueOnSubmittedWorkDone. And what
+ * the replays of the submits did (wvk_census). */
 extern uint64_t wvk_worker_wait_ns, wvk_worker_waits, wvk_early_retires;
+extern void wvk_census_line(char *line, size_t size, uint32_t frames);
 
 static void
 wink_vk_census(void)
@@ -1942,6 +1944,8 @@ wink_vk_census(void)
            __atomic_exchange_n(&wvk_worker_wait_ns, 0, __ATOMIC_RELAXED) / 1e6 / presents,
            __atomic_exchange_n(&wvk_worker_waits, 0, __ATOMIC_RELAXED) / (double)presents, presents,
            __atomic_exchange_n(&wvk_early_retires, 0, __ATOMIC_RELAXED) / (double)presents);
+   wvk_census_line(line, sizeof(line), presents);
+   log_dbg("Vulkan a frame, over %u presents: %s\n", presents, line);
    presents = 0;
 }
 #endif
