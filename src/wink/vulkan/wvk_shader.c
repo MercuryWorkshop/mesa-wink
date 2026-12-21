@@ -71,6 +71,9 @@ wvk_init_nir_options(nir_shader_compiler_options *options)
     * from firstInstance. GL's gl_InstanceID does not, which is why the GL
     * driver leaves this off. */
    options->instance_id_includes_base_index = true;
+   /* Vulkan's provoking vertex is the first, as WGSL's: flat costs nothing
+    * here. */
+   options->io_options &= ~nir_io_always_interpolate_convergent_fs_inputs;
    /* Half floats in and out of words, for texel buffers and attributes:
     * the SPIR-V emitter has them, and lowered they would be 16-bit
     * integers, which WGSL does not have. */

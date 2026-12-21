@@ -1872,6 +1872,12 @@ gex_wgpu_nir_options(void)
        * array where SPIR-V requires a scalar one, and Tint rejects the
        * module. clip_distance's two functional cases fail on exactly that. */
       .compact_arrays = true,
+      /* A varying every vertex gives the same value -- a sun direction worked
+       * out from uniforms, which shaderpacks have on most programs -- stays
+       * interpolated. nir_opt_varyings would make it flat, and a flat varying
+       * costs GL a reordered index list a draw, for the provoking vertex
+       * WGSL cannot name (gex_wgpu_draw_provoking_last). */
+      .io_options = nir_io_always_interpolate_convergent_fs_inputs,
       /* Deliberately not vertex_id_zero_based or lower_base_vertex: the
        * SPIR-V emitter below implements load_vertex_id and load_base_vertex,
        * and asking NIR for the zero-based form instead produces
