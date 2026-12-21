@@ -614,6 +614,10 @@ wvk_device_finish_pipeline_caches(struct wvk_device *dev)
       }
       _mesa_hash_table_destroy(dev->pipeline_layouts, NULL);
    }
+   /* Before the layouts, which say what each entry is. */
+   age_bind_groups(dev, true);
+   _mesa_hash_table_destroy(dev->bind_groups, NULL);
+   dev->bind_groups = NULL;
    if (dev->bind_group_layouts) {
       hash_table_foreach(dev->bind_group_layouts, he) {
          struct wvk_bgl *l = (void *)he->key;
@@ -716,9 +720,6 @@ wvk_device_finish_pipeline_caches(struct wvk_device *dev)
             wgpuRenderPipelineRelease(dev->shadow_pipelines[i][j]);
       }
    }
-   age_bind_groups(dev, true);
-   _mesa_hash_table_destroy(dev->bind_groups, NULL);
-   dev->bind_groups = NULL;
    if (dev->null_buffer)
       wgpuBufferRelease(dev->null_buffer);
    if (dev->null_storage)
