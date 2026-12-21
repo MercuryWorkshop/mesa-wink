@@ -1438,6 +1438,16 @@ swap_here(wink_surface *s)
    wgpuTextureRelease(current.texture);
 }
 
+/* After a swap: `frames` animation frames, or one turn of the event loop,
+ * and the GPU done with the frame before this one. */
+static void
+pace_frame(int frames)
+{
+   WGPUQueue queue = wgpuDeviceGetQueue(wink.device);
+   wink_js_pace_frame(queue, frames);
+   wgpuQueueRelease(queue);
+}
+
 static void
 swap_rpc(void *p)
 {
@@ -1454,7 +1464,7 @@ swap_glthread(struct gl_context *ctx, void *p)
    (void)ctx;
    wink_surface *s = p;
    swap_here(s);
-   wink_js_yield_frame(s->swap_interval > 0 ? s->swap_interval : 0);
+   pace_frame(s->swap_interval > 0 ? s->swap_interval : 0);
 }
 #endif
 
@@ -1560,7 +1570,7 @@ wink_swap_buffers(wink_surface *s)
    /* Remote without a current context: nothing to pace, and this thread
     * need not be one that can suspend. */
    if (!wink.remote && s->swap_interval != WINK_SWAP_UNPACED)
-      wink_js_yield_frame(s->swap_interval);
+      pace_frame(s->swap_interval);
    return WINK_OK;
 }
 

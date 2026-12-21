@@ -194,7 +194,9 @@ WINK_EXPORT int wink_swap_buffers(wink_surface *surface);
  * and what a loop that never returns to the browser needs. On the owning
  * thread that suspends through JSPI, like a readback. WINK_SWAP_UNPACED
  * never waits; it is the default, except with WINK_INIT_GL_ON_MAIN_THREAD,
- * where the main thread paces with a default of 1 and UNPACED means 0. */
+ * where the main thread paces with a default of 1 and UNPACED means 0.
+ * A swap that waits at all also waits until the GPU has finished the frame
+ * before it, so that frames never pile up. */
 #define WINK_SWAP_UNPACED (-1)
 WINK_EXPORT int wink_swap_interval(wink_surface *surface, int interval);
 

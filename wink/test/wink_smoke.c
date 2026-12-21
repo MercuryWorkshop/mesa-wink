@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "wink.h"
 
@@ -980,6 +981,89 @@ norm16_attachments(void)
    p_glDeleteProgram(write_prog);
    p_glDeleteProgram(read_prog);
    p_glDeleteFramebuffers(1, &fbo);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* An unlimited frame rate is that of the frames drawn, not of the frames
+ * asked for: a swap that waits for no animation frame still has to wait for
+ * the GPU, or the picture falls further behind with each one. Draw frames
+ * that take it a while, then see how much of the work is left. */
+static double
+now_ms(void)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static void
+unlimited_frames(wink_surface *surface)
+{
+   static const char *vs =
+      "#version 330 core\n"
+      "void main() {\n"
+      "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+      "}\n";
+   static const char *fs =
+      "#version 330 core\n"
+      "uniform int turns; out vec4 color;\n"
+      "void main() {\n"
+      "  float x = gl_FragCoord.x * 0.01;\n"
+      "  for (int i = 0; i < turns; ++i) x = sin(x * 1.7 + gl_FragCoord.y);\n"
+      "  color = vec4(x);\n"
+      "}\n";
+   enum { SIZE = 1024, FRAMES = 40 };
+   GLuint prog = link_program(vs, fs, "unlimited frames");
+   GLuint vao, texture, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SIZE, SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glGenFramebuffers(1, &fbo);
+   p_glUseProgram(prog);
+   uint8_t px[4];
+   /* Find a cost of some 8 ms a frame, whatever the GPU. */
+   int turns = 16;
+   for (;; turns *= 2) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+      p_glViewport(0, 0, SIZE, SIZE);
+      p_glUniform1i(p_glGetUniformLocation(prog, "turns"), turns);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      const double start = now_ms();
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      if (now_ms() - start > 8 || turns >= 1 << 14)
+         break;
+   }
+   wink_swap_interval(surface, 0);
+   const double start = now_ms();
+   for (unsigned i = 0; i < FRAMES; ++i) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      wink_swap_buffers(surface);
+   }
+   const double drawn = now_ms();
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   const double end = now_ms(), frame = (end - start) / FRAMES;
+   note("unlimited frames: %.1f ms each with %d turns, the GPU %.1f ms behind", frame, turns, end - drawn);
+   CHECK(end - drawn < 6 * frame, "unlimited frames: the GPU was %.1f frames behind after %u",
+         (end - drawn) / frame, (unsigned)FRAMES);
+   wink_swap_interval(surface, (init_flags & WINK_INIT_GL_ON_MAIN_THREAD) ? 1 : WINK_SWAP_UNPACED);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "unlimited frames: context failed");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
 }
@@ -3031,6 +3115,7 @@ exercise(const char *label, int api, wink_surface *surface)
       flat_varyings();
       object_names();
       batched_copies();
+      unlimited_frames(surface);
    }
 
    p_glBindVertexArray(0);

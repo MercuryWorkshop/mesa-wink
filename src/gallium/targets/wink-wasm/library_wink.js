@@ -104,6 +104,23 @@ var LibraryWink = {
       });
     },
 
+    // A presented frame needs the event loop; pacing is waiting for more of
+    // it. One turn prefers scheduler.yield, which a worker's nested
+    // setTimeouts would otherwise clamp to 4 ms each. The one-second fallback
+    // is for hidden tabs, where requestAnimationFrame never fires and a stack
+    // waiting on it would be parked for good. `also` is waited for as well.
+    turn: function (frames, also) {
+      return new Promise(function (resolve) {
+        var left = frames;
+        var done = function () { if (also) also.then(resolve); else resolve(); };
+        var tick = function () { if (--left <= 0) done(); else requestAnimationFrame(tick); };
+        if (left > 0 && typeof requestAnimationFrame == 'function') requestAnimationFrame(tick);
+        else if (typeof scheduler != 'undefined' && scheduler['yield']) scheduler['yield']().then(done, done);
+        else setTimeout(done, 0);
+        setTimeout(resolve, 1000);
+      });
+    },
+
     wakeAll: function () {
       var waiting = WINK.waiting;
       if (!waiting.length) return;
@@ -388,26 +405,26 @@ var LibraryWink = {
     WINK.schedule();
   },
 
-  // A presented frame needs the event loop; pacing is waiting for more of it.
-  // One turn prefers scheduler.yield, which a worker's nested setTimeouts
-  // would otherwise clamp to 4 ms each. The one-second fallback is for hidden
-  // tabs, where requestAnimationFrame never fires and a stack waiting on it
-  // would be parked for good.
   wink_js_yield_frame__deps: ['$WINK'],
   wink_js_yield_frame: function (frames) {
-    return WINK.suspend(new Promise(function (resolve) {
-      var left = frames;
-      var settled = false;
-      var done = function () { if (!settled) { settled = true; resolve(); } };
-      var tick = function () { if (--left <= 0) done(); else requestAnimationFrame(tick); };
-      if (left > 0 && typeof requestAnimationFrame == 'function') requestAnimationFrame(tick);
-      else if (typeof scheduler != 'undefined' && scheduler['yield']) scheduler['yield']().then(done, done);
-      else setTimeout(done, 0);
-      setTimeout(done, 1000);
-    }));
+    return WINK.suspend(WINK.turn(frames));
   },
   wink_js_yield_frame__postset:
     "if (typeof WebAssembly.Suspending == 'function') _wink_js_yield_frame = new WebAssembly.Suspending(_wink_js_yield_frame);",
+
+  // The same after a swap, whose frame has just gone to the queue: and until
+  // the GPU has finished the frame before it. WebGPU queues whatever it is
+  // given, so without this a swap that waits for no animation frame let
+  // frames pile up, each shown later than the last, while an application
+  // counted them as drawn.
+  wink_js_pace_frame__deps: ['$WINK'],
+  wink_js_pace_frame: function (queuePtr, frames) {
+    var before = WINK.frameDone;
+    WINK.frameDone = WebGPU.getJsObject(queuePtr)['onSubmittedWorkDone']().catch(function () {});
+    return WINK.suspend(WINK.turn(frames, before));
+  },
+  wink_js_pace_frame__postset:
+    "if (typeof WebAssembly.Suspending == 'function') _wink_js_pace_frame = new WebAssembly.Suspending(_wink_js_pace_frame);",
 };
 
 mergeInto(LibraryManager.library, LibraryWink);

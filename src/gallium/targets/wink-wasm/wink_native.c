@@ -59,6 +59,13 @@ wink_js_yield_frame(int frames)
    (void)frames;
 }
 
+void
+wink_js_pace_frame(void *queue, int frames)
+{
+   (void)queue;
+   (void)frames;
+}
+
 void *
 wink_native_create_surface(void *layer)
 {
