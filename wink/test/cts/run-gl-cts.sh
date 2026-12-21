@@ -45,7 +45,7 @@ deqp = "$BUILD/modules/gles2/deqp-gles2"
 caselists = ["$M/gles2-main.txt"]
 deqp_args = [$ARGS]
 version_check = "OpenGL ES 3.2"
-renderer_check = "gex WebGPU"
+renderer_check = "wink OpenGL"
 
 [[deqp]]
 deqp = "$BUILD/modules/gles3/deqp-gles3"

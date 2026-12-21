@@ -8,6 +8,7 @@
 #include "gex_wgpu_public.h"
 #include "gex_wgpu_nir.h"
 #include "gex_wgpu_tint.h"
+#include "wink_device_name.h"
 
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
@@ -2333,6 +2334,7 @@ struct gex_wgpu_screen {
    /* The largest buffer the device makes, as gex_wgpu_resource_create sizes
     * them: a multiple of sixteen that pipe_box's signed offsets reach. */
    uint32_t max_buffer_size;
+   char name[256];
    /* Buffers and textures let go of, destroyed once nothing recorded may
     * still use them: see gex_wgpu_doom. `doom_serial` counts them, and
     * `open_encoders` is each context whose pending encoder is open, with
@@ -19959,11 +19961,42 @@ gex_wgpu_set_constant_buffer(struct pipe_context *pipe,
    }
 }
 
+/* The device as GL_RENDERER names it, with "NV" for "NVIDIA". Minecraft
+ * (GlHeuristics) looks for that name to work around NVIDIA's own GL driver:
+ * it stops using ARB_buffer_storage, and the persistent mappings that go with
+ * it, which this driver has no reason to lose. */
+static void
+gex_wgpu_name_without_quirks(char *name)
+{
+   for (char *at = name; *at;) {
+      if (strncasecmp(at, "nvidia", 6)) {
+         ++at;
+         continue;
+      }
+      at[0] = 'N';
+      at[1] = 'V';
+      memmove(at + 2, at + 6, strlen(at + 6) + 1);
+      at += 2;
+   }
+}
+
+PUBLIC void
+gex_wgpu_renderer_name(struct pipe_screen *base, const char *api, char *out,
+                       size_t size)
+{
+   struct gex_wgpu_screen *screen = gex_screen(base);
+   WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+   wgpuDeviceGetAdapterInfo(screen->device, &info);
+   wink_driver_name(out, size, api, &info);
+   wgpuAdapterInfoFreeMembers(info);
+   gex_wgpu_name_without_quirks(out);
+}
+
+/* What a frontend other than wink.c, which adds the version, reports. */
 static const char *
 gex_wgpu_get_name(struct pipe_screen *screen)
 {
-   (void)screen;
-   return "gex WebGPU (bring-up)";
+   return gex_screen(screen)->name;
 }
 
 static const char *
@@ -55384,6 +55417,8 @@ gex_wgpu_screen_create(WGPUDevice device)
    }
 
    gex_wgpu_init_shader_caps(screen);
+   gex_wgpu_renderer_name(&screen->base, "OpenGL", screen->name,
+                          sizeof(screen->name));
    screen->base.get_name = gex_wgpu_get_name;
    screen->base.get_vendor = gex_wgpu_get_vendor;
    screen->base.get_device_vendor = gex_wgpu_get_device_vendor;

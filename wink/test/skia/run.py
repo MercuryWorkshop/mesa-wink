@@ -147,12 +147,12 @@ def inspect_run(expected, log, returncode, route, reference=False):
     if reference:
         # Ganesh keeps a sentinel GL context alive for Vulkan/TSAN. It does
         # not render this configuration; check the selected API's identity.
-        if any('gex' in ' '.join(r).lower() or 'wink on' in ' '.join(r).lower() for r in matching):
+        if any('wink ' in ' '.join(r).lower() for r in matching):
             problems.append('reference unexpectedly uses Wink')
     elif api == 'gles':
-        if not matching or any('gex' not in ' '.join(r).lower() for r in matching):
+        if not matching or any('wink opengl' not in ' '.join(r).lower() for r in matching):
             problems.append('GLES backend is not Wink')
-    elif not matching or any('wink on' not in ' '.join(r).lower() for r in matching):
+    elif not matching or any('wink vulkan' not in ' '.join(r).lower() for r in matching):
         problems.append('Vulkan backend is not Wink')
     # Capture errors even where the graphics API leaves DM's exit status zero.
     if re.search(r'validation error|webgpu error|uncaptured error|device (?:lost|error)|WINK_SKIA_CONTEXT_FAILED', log, re.I):
@@ -298,7 +298,7 @@ def execute(a):
     if a.role == 'candidate':
         if not a.icd:
             env['VK_DRIVER_FILES'] = str(MESA / 'build/wvk-native/src/wink/vulkan/wink_devenv_icd.aarch64.json')
-        env['WINK_SKIA_EXPECT_VULKAN'] = 'wink on'
+        env['WINK_SKIA_EXPECT_VULKAN'] = 'wink Vulkan'
     else:
         env.pop('WINK_SKIA_EXPECT_VULKAN', None)
     env.pop('WINK_SKIA_REFERENCE_GLES', None)

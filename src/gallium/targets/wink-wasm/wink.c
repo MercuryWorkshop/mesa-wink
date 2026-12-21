@@ -86,6 +86,8 @@ struct wink_context {
    struct st_context *st;
    enum wink_api api;
    int major, minor;
+   /* GL_RENDERER, which st_context only points to. */
+   char renderer[256];
 };
 
 struct image_entry {
@@ -392,6 +394,9 @@ init_here(const wink_init_attribs *a)
       device = wink_js_acquire_device();
    if (!device)
       return WINK_ERROR_NO_WEBGPU;
+#ifdef __EMSCRIPTEN__
+   wink_js_ensure_adapter_info(device);
+#endif
 
    memset(&wink.options, 0, sizeof(wink.options));
    wink_fill_st_options(&wink.options);
@@ -1005,6 +1010,15 @@ context_create_here(const wink_context_attribs *a, int *status)
           : profile == API_OPENGL_CORE ? WINK_API_OPENGL_CORE : WINK_API_OPENGL_COMPAT;
    c->major = have / 10;
    c->minor = have % 10;
+   /* "wink OpenGL 4.6 on WebGPU (...)": the version is only known here.
+    * driconf's force_gl_renderer still wins. */
+   if (!st->ctx->Const.RendererOverride) {
+      char api[32];
+      snprintf(api, sizeof(api), "OpenGL%s %d.%d", c->api == WINK_API_OPENGL_ES ? " ES" : "",
+               c->major, c->minor);
+      gex_wgpu_renderer_name(wink.fscreen.screen, api, c->renderer, sizeof(c->renderer));
+      st->ctx->Const.RendererOverride = c->renderer;
+   }
    set_status(status, WINK_OK);
    return c;
 }

@@ -15,6 +15,7 @@ void wink_fill_st_options(struct st_config_options *options);
  * WebAssembly.Suspending there. */
 struct util_queue;
 int wink_js_has_jspi(void);
+void wink_js_ensure_adapter_info(void *device);      /* WGPUDevice */
 void *wink_js_acquire_device(void);                 /* WGPUDevice; suspends */
 void *wink_js_create_surface(const char *selector); /* WGPUSurface, or NULL */
 int wink_js_get_env(char *buf, int len);

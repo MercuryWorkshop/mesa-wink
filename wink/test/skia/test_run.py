@@ -37,7 +37,7 @@ class DependencyAdaptation(unittest.TestCase):
 
 class ExecutionIntegrity(unittest.TestCase):
     task = ('gles', 'gm', '', 'clip')
-    log = ('WINK_SKIA_BACKEND\tgles\tgex WebGPU\n'
+    log = ('WINK_SKIA_BACKEND\tgles\twink OpenGL ES 3.2 on WebGPU (Apple M2, Metal)\n'
            'WINK_SKIA_START\tgles\tgm\t\tclip\n'
            'WINK_SKIA_DONE\tgles\tgm\t\tclip\n')
 
@@ -75,7 +75,7 @@ class ExecutionIntegrity(unittest.TestCase):
             self.assertFalse(self.check_log(self.log + extra)['pass'])
 
     def test_wrong_backend_and_wink_reference_fail(self):
-        self.assertFalse(self.check_log(self.log.replace('gex WebGPU', 'Apple GL'))['pass'])
+        self.assertFalse(self.check_log(self.log.replace('wink OpenGL ES', 'Apple GL'))['pass'])
         self.assertFalse(suite.inspect_run([self.task], self.log, 0, 'gles', reference=True)['pass'])
 
     def test_gpu_unit_with_no_context_is_not_a_pass(self):
@@ -89,9 +89,9 @@ class ExecutionIntegrity(unittest.TestCase):
 
     def test_vulkan_unit_cannot_count_sentinel_gles_as_gpu_work(self):
         task = ('unit', 'test', '', 'VKOnly')
-        log = ('WINK_SKIA_BACKEND\tvulkan\twink on Metal\n'
+        log = ('WINK_SKIA_BACKEND\tvulkan\twink Vulkan 1.3 on WebGPU (Apple M2, Metal)\n'
                'WINK_SKIA_START\tunit\ttest\t\tVKOnly\n'
-               'WINK_SKIA_BACKEND\tgles\tgex WebGPU\n'
+               'WINK_SKIA_BACKEND\tgles\twink OpenGL ES 3.2 on WebGPU (Apple M2, Metal)\n'
                'WINK_SKIA_DONE\tunit\ttest\t\tVKOnly\n')
         result = suite.inspect_run([task], log, 0, 'vk')
         self.assertFalse(result['pass'])

@@ -273,6 +273,7 @@ var LibraryWink = {
         }
         var desc = WINK.descriptor(adapter);
         if (Module['winkDeviceDescriptor']) desc = Module['winkDeviceDescriptor'](adapter, desc) || desc;
+        WINK.adapterInfo = adapter['info'];
         return WINK.adopt(await adapter['requestDevice'](desc));
       } catch (e) {
         err('wink: requesting a WebGPU device failed: ' + e);
@@ -282,6 +283,17 @@ var LibraryWink = {
   },
   wink_js_acquire_device__postset:
     "if (typeof WebAssembly.Suspending == 'function') _wink_js_acquire_device = new WebAssembly.Suspending(_wink_js_acquire_device);",
+
+  // GPUDevice.adapterInfo, which the drivers name the device from, for a
+  // browser too old to have it: the adapter's, or nothing.
+  wink_js_ensure_adapter_info__deps: ['$WINK', '$WebGPU'],
+  wink_js_ensure_adapter_info: function (devicePtr) {
+    var device = WebGPU.getJsObject(devicePtr);
+    if (device['adapterInfo']) return;
+    var info = WINK.adapterInfo || {'vendor': '', 'architecture': '', 'device': '', 'description': '',
+                                    'subgroupMinSize': 4, 'subgroupMaxSize': 128, 'isFallbackAdapter': false};
+    Object.defineProperty(device, 'adapterInfo', {'value': info});
+  },
 
   // wgpuInstanceCreateSurface's work, with a wider idea of where the canvas
   // is: a worker has no document to query, and an embedder may already hold

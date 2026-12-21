@@ -2532,6 +2532,16 @@ exercise(const char *label, int api, wink_surface *surface)
    const char *version = (const char *)p_glGetString(GL_VERSION);
    const char *renderer = (const char *)p_glGetString(GL_RENDERER);
    note("%s: %d.%d -- %s -- %s", label, major, minor, version ? version : "?", renderer ? renderer : "?");
+   /* What applications look for: Minecraft wants the vendor to be Mesa
+    * exactly, warns of a GL_VERSION with Metal in it, and gives up persistent
+    * mappings for a GL_RENDERER with NVIDIA in it. */
+   char want[64];
+   snprintf(want, sizeof(want), "wink OpenGL%s %d.%d on WebGPU (", api == WINK_API_OPENGL_ES ? " ES" : "",
+            major, minor);
+   CHECK(renderer && !strncmp(renderer, want, strlen(want)) && !strstr(renderer, "nvidia"),
+         "%s: GL_RENDERER is not \"%s...\"", label, want);
+   CHECK(!strcmp((const char *)p_glGetString(GL_VENDOR), "Mesa") && !strstr(version, "Metal"),
+         "%s: GL_VENDOR or GL_VERSION", label);
 
    /* Clear and read back: the read suspends until the GPU is done. */
    p_glViewport(0, 0, W, H);

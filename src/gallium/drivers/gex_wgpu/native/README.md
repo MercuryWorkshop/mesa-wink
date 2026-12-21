@@ -81,7 +81,7 @@ xvfb-run -a ./run-deqp.sh cpu  # the same with ASTC/ETC2 hidden, so st/mesa deco
 The expectations are `../ci/gex_wgpu-{fails,flakes,skips}.txt`, which
 deqp-runner compares against. They start empty; seed `gex_wgpu-fails.txt` from
 the first full run's `failures.csv`. The suite checks that the context really
-is "OpenGL ES 3.2" on "gex WebGPU" before running anything. A browser build
+is "OpenGL ES 3.2" on "wink OpenGL" before running anything. A browser build
 gets the same driconf defaults (wink fills them), so what passes here should
 pass there.
 

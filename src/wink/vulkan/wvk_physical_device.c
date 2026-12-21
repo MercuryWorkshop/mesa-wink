@@ -27,6 +27,7 @@
 #include "vk_shader_module.h"
 
 #include "git_sha1.h"
+#include "wink_device_name.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 
@@ -1198,33 +1199,11 @@ get_device_properties(const struct wvk_physical_device *pdev,
          l->maxDynamicUniformBuffersPerPipelineLayout + l->maxDynamicStorageBuffersPerPipelineLayout,
    };
 
-   /* "wink on Apple M2 (Metal)": what the device is, and what it is on. */
-   const char *backend;
-   switch (pdev->info.backendType) {
-   case WGPUBackendType_Metal: backend = "Metal"; break;
-   case WGPUBackendType_Vulkan: backend = "Vulkan"; break;
-   case WGPUBackendType_D3D12: backend = "D3D12"; break;
-   case WGPUBackendType_D3D11: backend = "D3D11"; break;
-   case WGPUBackendType_OpenGL: backend = "OpenGL"; break;
-   case WGPUBackendType_OpenGLES: backend = "OpenGL ES"; break;
-   case WGPUBackendType_WebGPU: backend = "browser"; break;
-   default: backend = "WebGPU"; break;
-   }
-   /* A browser keeps the device's name to itself, and says at most the
-    * vendor and the architecture. */
-   const WGPUAdapterInfo *info = &pdev->info;
-   char what[128];
-   if (wvk_sv_len(info->device) || wvk_sv_len(info->description)) {
-      const WGPUStringView name = wvk_sv_len(info->device) ? info->device : info->description;
-      snprintf(what, sizeof(what), "%.*s", wvk_sv_len(name), name.data);
-   } else if (wvk_sv_len(info->vendor)) {
-      snprintf(what, sizeof(what), "%.*s%s%.*s", wvk_sv_len(info->vendor), info->vendor.data,
-               wvk_sv_len(info->architecture) ? " " : "", wvk_sv_len(info->architecture),
-               info->architecture.data ? info->architecture.data : "");
-   } else {
-      snprintf(what, sizeof(what), "WebGPU");
-   }
-   snprintf(p->deviceName, sizeof(p->deviceName), "wink on %s (%s)", what, backend);
+   /* "wink Vulkan 1.3 on WebGPU (Apple M2, Metal)". */
+   char api[32];
+   snprintf(api, sizeof(api), "Vulkan %u.%u", VK_API_VERSION_MAJOR(p->apiVersion),
+            VK_API_VERSION_MINOR(p->apiVersion));
+   wink_driver_name(p->deviceName, sizeof(p->deviceName), api, &pdev->info);
 
    memcpy(p->pipelineCacheUUID, instance->driver_uuid, VK_UUID_SIZE);
    memcpy(p->driverUUID, instance->driver_uuid, VK_UUID_SIZE);
@@ -1267,8 +1246,7 @@ get_device_properties(const struct wvk_physical_device *pdev,
    memcpy(p->optimalTilingLayoutUUID, instance->driver_uuid, VK_UUID_SIZE);
    p->identicalMemoryTypeRequirements = true;
    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "wink");
-   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1
-            ", Vulkan on WebGPU (%s)", backend);
+   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 }
 
 static void
