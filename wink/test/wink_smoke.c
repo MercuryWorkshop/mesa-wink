@@ -110,6 +110,10 @@ note(const char *fmt, ...)
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
    X(void, Enable, (GLenum))                                                   \
    X(void, Disable, (GLenum))                                                  \
+   X(void, ClearDepth, (GLclampd))                                               \
+   X(void, CopyImageSubData, (GLuint, GLenum, GLint, GLint, GLint, GLint,        \
+                              GLuint, GLenum, GLint, GLint, GLint, GLint,        \
+                              GLsizei, GLsizei, GLsizei))                        \
    X(void, CreateTextures, (GLenum, GLsizei, GLuint *))                          \
    X(void, CreateFramebuffers, (GLsizei, GLuint *))                              \
    X(void, CreateVertexArrays, (GLsizei, GLuint *))                              \
@@ -1118,6 +1122,104 @@ buffer_read_sources(void)
    p_glDeleteProgram(prog);
    p_glDeleteShader(shader);
    p_glDeleteBuffers(3, buffers);
+}
+
+/* Texture copies and blits among clears, uploads and each other, with nothing
+ * read until the end: each has to see what was written before it and nothing
+ * written after. Then a depth texture, copied and sampled through a blit. */
+extern uint64_t gex_wgpu_copies_in_batch;
+
+static void
+batched_copies(void)
+{
+   enum { N = 16, COUNT = 7 };
+   GLuint tex[COUNT], fbo[COUNT], depth[2], depth_fbo[2];
+   p_glGenTextures(COUNT, tex);
+   p_glGenFramebuffers(COUNT, fbo);
+   for (int i = 0; i < COUNT; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, tex[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, N, N, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+   }
+   p_glFinish();
+   const uint64_t before = gex_wgpu_copies_in_batch;
+#define FILL(i, r, g, b)                                                     \
+   (p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]), p_glClearColor(r, g, b, 1), \
+    p_glClear(GL_COLOR_BUFFER_BIT))
+#define COPY(from, to)                                                       \
+   p_glCopyImageSubData(tex[from], GL_TEXTURE_2D, 0, 0, 0, 0, tex[to],       \
+                        GL_TEXTURE_2D, 0, 0, 0, 0, N, N, 1)
+#define BLIT(from, to, x1)                                                   \
+   (p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[from]),                     \
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[to]),                       \
+    p_glBlitFramebuffer(0, 0, x1, N, 0, 0, N, N, GL_COLOR_BUFFER_BIT, GL_NEAREST))
+   FILL(0, 1, 0, 0);
+   COPY(0, 1);                   /* 1 red */
+   FILL(0, 0, 1, 0);
+   BLIT(0, 2, N);                /* 2 green */
+   BLIT(1, 3, N / 2);            /* 3 red, scaled */
+   uint8_t blue[N * N * 4];
+   for (int i = 0; i < N * N; ++i)
+      memcpy(blue + i * 4, (const uint8_t[4]){0, 0, 255, 255}, 4);
+   p_glBindTexture(GL_TEXTURE_2D, tex[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, N, N, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+   COPY(0, 4);                   /* 4 blue */
+   COPY(3, 5);                   /* 5 red */
+   FILL(1, 1, 1, 0);
+   FILL(3, 1, 1, 0);
+   COPY(4, 6);
+   COPY(5, 6);                   /* 6 red, over blue */
+   const uint64_t batched = gex_wgpu_copies_in_batch - before;
+   static const int want[COUNT][3] = {
+      {0, 0, 255}, {255, 255, 0}, {0, 255, 0}, {255, 255, 0},
+      {0, 0, 255}, {255, 0, 0}, {255, 0, 0},
+   };
+   for (int i = 0; i < COUNT; ++i) {
+      uint8_t px[4];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      read_center(px, N, N);
+      CHECK(near(px, want[i][0], want[i][1], want[i][2]),
+            "batched copies: texture %d is %u,%u,%u", i, px[0], px[1], px[2]);
+   }
+   /* A remote context may not have run them until the reads above. */
+   p_glFinish();
+   CHECK(batched || gex_wgpu_copies_in_batch > before, "batched copies: none was");
+#undef FILL
+#undef COPY
+#undef BLIT
+
+   p_glGenTextures(2, depth);
+   p_glGenFramebuffers(2, depth_fbo);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, depth[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, N, N, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, depth_fbo[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth[i], 0);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, depth_fbo[0]);
+   p_glClearDepth(0.25);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glCopyImageSubData(depth[0], GL_TEXTURE_2D, 0, 0, 0, 0, depth[1],
+                        GL_TEXTURE_2D, 0, 0, 0, 0, N, N, 1);
+   p_glClearDepth(1.0);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, depth_fbo[1]);
+   float z = 0;
+   p_glReadPixels(N / 2, N / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+   CHECK(fabsf(z - 0.25f) < 0.001f, "batched copies: depth %f", z);
+
+   GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR, "batched copies: GL error 0x%x", err);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteFramebuffers(COUNT, fbo);
+   p_glDeleteFramebuffers(2, depth_fbo);
+   p_glDeleteTextures(COUNT, tex);
+   p_glDeleteTextures(2, depth);
 }
 
 /* Names from glGen* and glCreate* of each kind, few and many at a time, with
@@ -2855,6 +2957,7 @@ exercise(const char *label, int api, wink_surface *surface)
       large_buffers();
       flat_varyings();
       object_names();
+      batched_copies();
    }
 
    p_glBindVertexArray(0);

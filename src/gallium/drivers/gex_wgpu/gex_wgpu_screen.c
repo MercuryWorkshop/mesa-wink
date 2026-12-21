@@ -30186,16 +30186,23 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
  * and keeps the immediate path. GEX_WGPU_NO_COPY_INBATCH=1 submits as before. */
 uint64_t gex_wgpu_copies_in_batch;
 
+/* GEX_WGPU_NO_COPY_INBATCH=1: every copy and blit submits the batch first. */
+static bool
+gex_wgpu_copies_batched(void)
+{
+   static int on = -1;   /* benign race: every thread reads the same */
+   if (on < 0)
+      on = GEX_GETENV_ONCE("GEX_WGPU_NO_COPY_INBATCH") == NULL;
+   return on != 0;
+}
+
 static bool
 gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
                               struct pipe_resource *dst, unsigned dstx,
                               struct pipe_resource *src,
                               const struct pipe_box *box)
 {
-   static int off = -1;   /* benign race: every thread reads the same */
-   if (off < 0)
-      off = GEX_GETENV_ONCE("GEX_WGPU_NO_COPY_INBATCH") != NULL;
-   if (off || ctx->failed || box->width <= 0)
+   if (!gex_wgpu_copies_batched() || ctx->failed || box->width <= 0)
       return false;
    struct gex_wgpu_resource *gex_dst = gex_resource(dst);
    struct gex_wgpu_resource *gex_src = gex_resource(src);
@@ -30233,6 +30240,76 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* A copy between two textures, recorded into the pending batch: a shaderpack
+ * copies its colour and depth targets between its passes, ~4 times a frame,
+ * and gex_wgpu_copy_texture_region costs two submits, the batch's and its own.
+ * Only what it would do with one copy command, no scratch and no refusal, and
+ * between textures whose bytes are all in the texture: a scratch or an alias
+ * is copied back at the submit. */
+static bool
+gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
+                               struct pipe_resource *dst, unsigned dst_level,
+                               unsigned dstx, unsigned dsty, unsigned dstz,
+                               struct pipe_resource *src, unsigned src_level,
+                               const struct pipe_box *box)
+{
+   if (!gex_wgpu_copies_batched() || ctx->failed || !dst || !src ||
+       dst->target == PIPE_BUFFER || src->target == PIPE_BUFFER)
+      return false;
+   struct gex_wgpu_resource *gdst = gex_resource(dst);
+   struct gex_wgpu_resource *gsrc = gex_resource(src);
+   if (!gdst->texture || !gsrc->texture || gdst->texture == gsrc->texture ||
+       gdst->rt_scratch || gsrc->rt_scratch || gdst->image_alias ||
+       gsrc->image_alias || gdst->packed_image_buffer ||
+       gsrc->packed_image_buffer || gdst->ms_tile_layers ||
+       gsrc->ms_tile_layers || dst->nr_samples > 1 || src->nr_samples > 1 ||
+       util_format_is_compressed(src->format) ||
+       util_format_is_compressed(dst->format) ||
+       gex_wgpu_texture_format(util_format_linear(dst->format)) !=
+          gex_wgpu_texture_format(util_format_linear(src->format)) ||
+       util_format_linear(dst->format) != util_format_linear(src->format))
+      return false;
+   const unsigned src_w = u_minify(src->width0, src_level);
+   const unsigned src_h = u_minify(src->height0, src_level);
+   const unsigned dst_w = u_minify(dst->width0, dst_level);
+   const unsigned dst_h = u_minify(dst->height0, dst_level);
+   if (box->x < 0 || box->y < 0 || box->z < 0 || box->width <= 0 ||
+       box->height <= 0 || box->depth <= 0 ||
+       box->x + (unsigned)box->width > src_w ||
+       box->y + (unsigned)box->height > src_h ||
+       dstx + (unsigned)box->width > dst_w ||
+       dsty + (unsigned)box->height > dst_h)
+      return false;
+   if (util_format_is_depth_or_stencil(src->format) &&
+       (box->width != src_w || box->height != src_h || src_w != dst_w ||
+        src_h != dst_h))
+      return false;
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (!encoder)
+      return false;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gsrc->texture;
+   from.mipLevel = src_level;
+   from.origin = (WGPUOrigin3D){(uint32_t)box->x, (uint32_t)box->y,
+                                (uint32_t)box->z};
+   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   to.texture = gdst->texture;
+   to.mipLevel = dst_level;
+   to.origin = (WGPUOrigin3D){dstx, dsty, dstz};
+   const WGPUExtent3D extent = {(uint32_t)box->width, (uint32_t)box->height,
+                                (uint32_t)box->depth};
+   wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
+   gex_wgpu_batch_touch(ctx, src);
+   gex_wgpu_batch_touch(ctx, dst);
+   gdst->texture_written = true;
+   gdst->write_serial++;
+   ++gex_wgpu_copies_in_batch;
+   if (ctx->batch_touched_overflowed)
+      gex_wgpu_submit_pending(ctx);
+   return true;
+}
+
 static void
 gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               struct pipe_resource *dst, unsigned dst_level,
@@ -30240,6 +30317,10 @@ gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               struct pipe_resource *src, unsigned src_level,
                               const struct pipe_box *box)
 {
+   if (gex_wgpu_copy_texture_in_batch((struct gex_wgpu_context *)pipe, dst,
+                                      dst_level, dstx, dsty, dstz, src,
+                                      src_level, box))
+      return;
    if (dst && src && dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
        gex_wgpu_copy_buffer_in_batch((struct gex_wgpu_context *)pipe, dst, dstx,
                                      src, box))
@@ -30958,7 +31039,11 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Before the submit below: the drawn flip records into the batch. */
    if (info && gex_wgpu_flip_blit((struct gex_wgpu_context *)pipe, info))
       return;
-   gex_wgpu_submit_pending((struct gex_wgpu_context *)pipe);
+   /* What is drawn (u_blitter) and what is copied in the batch need no
+    * submit; a resolve, a transfer and a copy that does not fit the batch
+    * make their own. */
+   if (!gex_wgpu_copies_batched())
+      gex_wgpu_submit_pending((struct gex_wgpu_context *)pipe);
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    if (ctx->failed)
       return;
@@ -31212,6 +31297,12 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
+   if (!flip_y &&
+       gex_wgpu_copy_texture_in_batch(ctx, info->dst.resource, info->dst.level,
+                                      info->dst.box.x, info->dst.box.y,
+                                      info->dst.box.z, info->src.resource,
+                                      info->src.level, &info->src.box))
+      return;
    if (!gex_wgpu_copy_texture_region(pipe, info->dst.resource,
                                      info->dst.level, info->dst.box.x,
                                      info->dst.box.y, info->dst.box.z,
