@@ -5543,6 +5543,53 @@ gex_wgpu_split_image_arrays(nir_shader *nir)
    return true;
 }
 
+/* What a normalized format makes of a colour, where the texture behind it is
+ * a float one (gex_wgpu_format_backing) and would keep it as it came: at
+ * most 1, at least 0 or -1, and zero for NaN. BSL blends each frame's image
+ * into an RGBA16 texture it reads the next frame, and no GPU has a NaN come
+ * out of one; here a pixel's stayed, spread with the filter, and left the
+ * screen black until the texture was made anew.
+ *
+ * Two bits a target, as the shader's key has them: 1 unorm, 2 snorm. What
+ * blending adds to past 1 is not held. */
+static nir_def *
+gex_wgpu_norm_value(nir_builder *b, nir_def *value, unsigned kind)
+{
+   const unsigned bits = value->bit_size;
+   nir_def *v = bits == 32 ? value : nir_f2f32(b, value);
+   /* By its bits: a compiler may take it that no float is NaN. */
+   nir_def *nan = nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, v, 0x7fffffff));
+   v = nir_bcsel(b, nan, nir_imm_float(b, 0.0f), v);
+   v = kind == 1 ? nir_fsat(b, v)
+                 : nir_fclamp(b, v, nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
+   return bits == 32 ? v : nir_f2fN(b, v, bits);
+}
+
+/* 1 for a unorm format kept as float32, 2 for an snorm one, or 0. */
+static unsigned
+gex_wgpu_norm_kind(enum pipe_format format)
+{
+   if (gex_wgpu_format_backing(format) == PIPE_FORMAT_NONE)
+      return 0;
+   return util_format_is_unorm(format) ? 1 : util_format_is_snorm(format) ? 2 : 0;
+}
+
+/* imageStore, whose variable names the format. */
+static bool
+gex_wgpu_lower_norm_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_image_deref_store)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+   const unsigned kind = var ? gex_wgpu_norm_kind(var->data.image.format) : 0;
+   if (!kind)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[3], gex_wgpu_norm_value(b, intr->src[3].ssa, kind));
+   return true;
+}
+
 static void
 gex_wgpu_lower_image_shape(nir_shader *nir)
 {
@@ -6902,6 +6949,8 @@ gex_wgpu_lower_gallium_ubos(nir_shader *nir,
       return false;
    }
    gex_wgpu_lower_image_shape(nir);
+   /* While the variables still have the format they are bound with. */
+   nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_store, nir_metadata_control_flow, NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_image) {
       const unsigned slot = gex_wgpu_image_slot(var);
       if (slot >= GEX_WGPU_MAX_SHADER_IMAGES) {
@@ -10149,15 +10198,43 @@ gex_wgpu_fit_varyings(nir_shader *nir, const uint8_t *want)
  * stores nowhere, and this is what the compute path picks for the same
  * reason. */
 static enum pipe_format
-gex_wgpu_stage_image_format(const struct gex_wgpu_context *ctx,
-                            const struct gex_wgpu_shader *shader,
-                            mesa_shader_stage stage, unsigned i)
+gex_wgpu_stage_image_unit_format(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_shader *shader,
+                                 mesa_shader_stage stage, unsigned i)
 {
    if (!(shader->unformatted_images & ((uint16_t)1u << i)))
       return shader->image_formats[i];
    const struct pipe_image_view *iv =
       &ctx->shader_images[stage][shader->image_slots[i]];
    return iv->resource ? iv->format : PIPE_FORMAT_R8G8B8A8_UNORM;
+}
+
+static enum pipe_format gex_wgpu_stored_format(enum pipe_format format);
+
+/* As the texture behind it is stored. */
+static enum pipe_format
+gex_wgpu_stage_image_format(const struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_shader *shader,
+                            mesa_shader_stage stage, unsigned i)
+{
+   return gex_wgpu_stored_format(gex_wgpu_stage_image_unit_format(ctx, shader, stage, i));
+}
+
+/* Images the shader left the format out of, now that `formats` has it from
+ * what is bound. */
+static void
+gex_wgpu_set_image_formats(nir_shader *nir, unsigned count, uint16_t unformatted,
+                           const uint8_t *slots, const enum pipe_format *formats)
+{
+   for (unsigned stored = 0; stored < 2; ++stored) {
+      nir_foreach_variable_with_modes(var, nir, nir_var_image) {
+         for (unsigned i = 0; i < count; ++i)
+            if ((unformatted & ((uint16_t)1u << i)) && slots[i] == var->data.driver_location)
+               var->data.image.format = stored ? gex_wgpu_stored_format(formats[i]) : formats[i];
+      }
+      if (!stored)
+         nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_store, nir_metadata_control_flow, NULL);
+   }
 }
 
 /* Whether this draw's polygon offset has to be done in the shader.
@@ -16045,28 +16122,6 @@ gex_wgpu_lower_logicop_store(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* What a normalized format makes of a colour, where the texture behind it is
- * a float one (gex_wgpu_format_backing) and would keep it as it came: at
- * most 1, at least 0 or -1, and zero for NaN. BSL blends each frame's image
- * into an RGBA16 texture it reads the next frame, and no GPU has a NaN come
- * out of one; here a pixel's stayed, spread with the filter, and left the
- * screen black until the texture was made anew.
- *
- * Two bits a target, as the shader's key has them: 1 unorm, 2 snorm. What
- * blending adds to past 1 is not held. */
-static nir_def *
-gex_wgpu_norm_value(nir_builder *b, nir_def *value, unsigned kind)
-{
-   const unsigned bits = value->bit_size;
-   nir_def *v = bits == 32 ? value : nir_f2f32(b, value);
-   /* By its bits: a compiler may take it that no float is NaN. */
-   nir_def *nan = nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, v, 0x7fffffff));
-   v = nir_bcsel(b, nan, nir_imm_float(b, 0.0f), v);
-   v = kind == 1 ? nir_fsat(b, v)
-                 : nir_fclamp(b, v, nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
-   return bits == 32 ? v : nir_f2fN(b, v, bits);
-}
-
 static bool
 gex_wgpu_lower_norm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -16892,12 +16947,8 @@ gex_wgpu_norm_outputs(const struct gex_wgpu_context *ctx, uint32_t written)
    uint16_t kinds = 0;
    for (unsigned i = 0; i < MIN2(ctx->color_count, 8); ++i) {
       const enum pipe_format format = ctx->color_formats[i];
-      if (!ctx->colors[i] || !(written & (1u << i)) || gex_wgpu_format_backing(format) == PIPE_FORMAT_NONE)
-         continue;
-      if (util_format_is_unorm(format))
-         kinds |= 1u << (2 * i);
-      else if (util_format_is_snorm(format))
-         kinds |= 2u << (2 * i);
+      if (ctx->colors[i] && (written & (1u << i)))
+         kinds |= gex_wgpu_norm_kind(format) << (2 * i);
    }
    return kinds;
 }
@@ -17199,7 +17250,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    enum pipe_format want_image_formats[GEX_WGPU_MAX_SHADER_IMAGES];
    for (unsigned i = 0; i < fs->image_count; ++i)
       want_image_formats[i] =
-         gex_wgpu_stage_image_format(ctx, fs, MESA_SHADER_FRAGMENT, i);
+         gex_wgpu_stage_image_unit_format(ctx, fs, MESA_SHADER_FRAGMENT, i);
    for (unsigned i = fs->image_count; i < GEX_WGPU_MAX_SHADER_IMAGES; ++i)
       want_image_formats[i] = PIPE_FORMAT_NONE;
    /* ARB_polygon_offset_clamp, when the platform will not clamp for us. */
@@ -17574,14 +17625,9 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * PIPE_FORMAT_NONE reaches SPIR-V as an Unknown format, which is a
     * different capability and not one WGSL has. The same write-back the
     * compute variant does. */
-   if (fs->unformatted_images) {
-      nir_foreach_variable_with_modes(var, variant, nir_var_image) {
-         for (unsigned i = 0; i < fs->image_count; ++i)
-            if ((fs->unformatted_images & ((uint16_t)1u << i)) &&
-                fs->image_slots[i] == var->data.driver_location)
-               var->data.image.format = want_image_formats[i];
-      }
-   }
+   if (fs->unformatted_images)
+      gex_wgpu_set_image_formats(variant, fs->image_count, fs->unformatted_images,
+                                 fs->image_slots, want_image_formats);
    if (want_offset_clamp)
       gex_wgpu_lower_polygon_offset_clamp(variant, offset_clamp_factor,
                                           offset_clamp_units,
@@ -28016,7 +28062,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
        * format and binds r16f and r8 textures to them, so its ambient
        * occlusion was never written and every lit surface in Muck rendered
        * black from GL 4.3 up. */
-      if (gex_wgpu_storage_texture_format(format) ==
+      if (gex_wgpu_storage_texture_format(gex_wgpu_stored_format(format)) ==
              WGPUTextureFormat_Undefined &&
           iv->resource && gex_resource(iv->resource)->texture &&
           compute->images.dimensions[i] != WGPUTextureViewDimension_Undefined &&
@@ -28029,7 +28075,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
          compute->images.formats[i] = format;
          continue;
       }
-      if (gex_wgpu_storage_texture_format(format) ==
+      if (gex_wgpu_storage_texture_format(gex_wgpu_stored_format(format)) ==
           WGPUTextureFormat_Undefined) {
          static bool said;
          if (!said) {
@@ -28102,14 +28148,9 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
     * resolved format has to be written back onto it -- an image left as
     * PIPE_FORMAT_NONE reaches SPIR-V as an Unknown format, which is a
     * different capability and not one WGSL has. */
-   if (compute->images.unformatted) {
-      nir_foreach_variable_with_modes(var, clone, nir_var_image) {
-         for (unsigned i = 0; i < compute->images.count; ++i)
-            if ((compute->images.unformatted & ((uint16_t)1u << i)) &&
-                compute->images.slots[i] == var->data.driver_location)
-               var->data.image.format = compute->images.formats[i];
-      }
-   }
+   if (compute->images.unformatted)
+      gex_wgpu_set_image_formats(clone, compute->images.count, compute->images.unformatted,
+                                 compute->images.slots, compute->images.formats);
    /* And the ones resolved to a format with no storage texture become
     * packed images in this variant; see dyn_packed. */
    if (compute->dyn_packed) {
@@ -28512,7 +28553,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       } else {
          entries[count].storageTexture.access = compute->images.access[i];
          entries[count].storageTexture.format =
-            gex_wgpu_storage_texture_format(compute->images.formats[i]);
+            gex_wgpu_storage_texture_format(gex_wgpu_stored_format(compute->images.formats[i]));
          entries[count].storageTexture.viewDimension =
             compute->images.dimensions[i];
       }
