@@ -858,8 +858,10 @@ get_device_properties(const struct wvk_physical_device *pdev,
       .maxDescriptorSetStorageImages = 6 * l->maxStorageTexturesPerShaderStage,
       .maxDescriptorSetInputAttachments = MIN2(l->maxSampledTexturesPerShaderStage, 8),
 
-      /* Descriptor indexing: WebGPU's limits are the limits after binding
-       * too, which is less than Vulkan asks of them. */
+      /* Descriptor indexing: a set may have as many as there are bindings
+       * for (WVK_MAX_SET_SLOTS), as only those a shader names are bound: by
+       * constants, or by an index that is one of a few (wvk_shader.c). A
+       * shader of more than WebGPU binds a stage fails its pipeline. */
       .maxUpdateAfterBindDescriptorsInAllPools = 1u << 20,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
       .shaderSampledImageArrayNonUniformIndexingNative = false,
@@ -868,22 +870,20 @@ get_device_properties(const struct wvk_physical_device *pdev,
       .shaderInputAttachmentArrayNonUniformIndexingNative = false,
       .robustBufferAccessUpdateAfterBind = true,
       .quadDivergentImplicitLod = false,
-      .maxPerStageDescriptorUpdateAfterBindSamplers = l->maxSamplersPerShaderStage,
-      .maxPerStageDescriptorUpdateAfterBindUniformBuffers = ubos,
-      .maxPerStageDescriptorUpdateAfterBindStorageBuffers = ssbos,
-      .maxPerStageDescriptorUpdateAfterBindSampledImages = l->maxSampledTexturesPerShaderStage,
-      .maxPerStageDescriptorUpdateAfterBindStorageImages = l->maxStorageTexturesPerShaderStage,
+      .maxPerStageDescriptorUpdateAfterBindSamplers = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindUniformBuffers = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindStorageBuffers = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindSampledImages = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindStorageImages = WVK_MAX_SET_SLOTS,
       .maxPerStageDescriptorUpdateAfterBindInputAttachments = MIN2(l->maxSampledTexturesPerShaderStage, 8),
-      .maxPerStageUpdateAfterBindResources = l->maxSamplersPerShaderStage + ubos + ssbos +
-                                             l->maxSampledTexturesPerShaderStage +
-                                             l->maxStorageTexturesPerShaderStage + l->maxColorAttachments,
-      .maxDescriptorSetUpdateAfterBindSamplers = 6 * l->maxSamplersPerShaderStage,
-      .maxDescriptorSetUpdateAfterBindUniformBuffers = 6 * ubos,
+      .maxPerStageUpdateAfterBindResources = l->maxBindGroups * WVK_MAX_SET_SLOTS,
+      .maxDescriptorSetUpdateAfterBindSamplers = WVK_MAX_SET_SLOTS,
+      .maxDescriptorSetUpdateAfterBindUniformBuffers = WVK_MAX_SET_SLOTS,
       .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = l->maxDynamicUniformBuffersPerPipelineLayout,
-      .maxDescriptorSetUpdateAfterBindStorageBuffers = 6 * ssbos,
+      .maxDescriptorSetUpdateAfterBindStorageBuffers = WVK_MAX_SET_SLOTS,
       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = l->maxDynamicStorageBuffersPerPipelineLayout,
-      .maxDescriptorSetUpdateAfterBindSampledImages = 6 * l->maxSampledTexturesPerShaderStage,
-      .maxDescriptorSetUpdateAfterBindStorageImages = 6 * l->maxStorageTexturesPerShaderStage,
+      .maxDescriptorSetUpdateAfterBindSampledImages = WVK_MAX_SET_SLOTS,
+      .maxDescriptorSetUpdateAfterBindStorageImages = WVK_MAX_SET_SLOTS,
       .maxDescriptorSetUpdateAfterBindInputAttachments = MIN2(l->maxSampledTexturesPerShaderStage, 8),
       .maxVertexInputAttributes = l->maxVertexAttributes,
       /* Binding numbers up to Vulkan's minimum, onto WebGPU's slots: a

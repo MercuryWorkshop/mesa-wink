@@ -24,7 +24,7 @@ extra=()
 [ "$variant" = mt ] && extra+=(-sPTHREAD_POOL_SIZE=4)
 
 pids=()
-for t in wvk_smoke wvk_draw wvk_cells; do
+for t in wvk_smoke wvk_draw wvk_cells wvk_heap; do
   "$emcc" -O2 -I"$pkg/include" -I"$MESA/include" -I"$out/shaders" -Dmain=wvk_test_main \
     "$TESTS/$t.c" "$HERE/main.c" "$HERE/publish.c" "$out/shim.c" \
     "$pkg/lib/libwink.a" "$pkg/lib/libwink_webgpu.a" "$pkg/lib/libwink_tint.a" \

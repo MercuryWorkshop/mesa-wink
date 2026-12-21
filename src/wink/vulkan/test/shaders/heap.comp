@@ -1,0 +1,12 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+/* The same buffer twice, far into the set, and written as both. */
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 2) buffer Words { uint words[4]; } heap_words[];
+void main()
+{
+   heap_words[100].words[0] += 1u;
+   heap_words[101].words[1] += 1u;
+   heap_words[100].words[2] += 1u;
+   heap_words[101].words[3] += 1u;
+}

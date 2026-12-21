@@ -7654,6 +7654,35 @@ shades_at_1x1(nir_shader *nir)
    return false;
 }
 
+/* Whether a stage binds all the shader uses of its sets, which may have far
+ * more (Vulkan's limits after binding). Buffers past the limit are merged
+ * at the draw instead (bound_merges). */
+static bool
+binds_in_limits(struct wvk_device *dev, const struct wvk_shader *shader)
+{
+   const WGPULimits *l = &wvk_device_physical(dev)->limits;
+   uint32_t samplers = 0, textures = 0, images = 0;
+   for (uint32_t i = 0; i < shader->binding_count; ++i) {
+      const enum wvk_binding_kind kind = shader->bindings[i].kind;
+      samplers += kind == WVK_BINDING_SAMPLER || kind == WVK_BINDING_SAMPLER_COMPARE;
+      textures += kind == WVK_BINDING_TEXTURE;
+      images += kind == WVK_BINDING_STORAGE_TEXTURE;
+   }
+   const struct { const char *what; uint32_t count, limit; } used[] = {
+      { "samplers", samplers, l->maxSamplersPerShaderStage },
+      { "sampled images", textures, l->maxSampledTexturesPerShaderStage },
+      { "storage images", images, l->maxStorageTexturesPerShaderStage },
+   };
+   bool fits = true;
+   for (uint32_t i = 0; i < ARRAY_SIZE(used); ++i) {
+      if (used[i].count <= used[i].limit)
+         continue;
+      mesa_loge("%s shader %" PRIu64 " uses %u %s, and WebGPU binds %u a stage",
+                _mesa_shader_stage_to_string(shader->vk.stage), shader->id, used[i].count, used[i].what, used[i].limit);
+      fits = false;
+   }
+   return fits;
+}
 
 static VkResult
 compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
@@ -8204,6 +8233,10 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
    }
    if (!reflect_bindings(nir, info, shader, mem_ctx)) {
       result = vk_errorf(dev, VK_ERROR_UNKNOWN, "a shader uses what WebGPU cannot bind");
+      goto fail;
+   }
+   if (!binds_in_limits(dev, shader)) {
+      result = vk_errorf(dev, VK_ERROR_UNKNOWN, "a shader uses more descriptors than WebGPU binds a stage");
       goto fail;
    }
    util_dynarray_foreach(&bgra, uint32_t, at) {
