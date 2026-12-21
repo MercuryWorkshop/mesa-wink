@@ -146,6 +146,7 @@ note(const char *fmt, ...)
    X(void, PushAttrib, (GLbitfield))                                             \
    X(void, PopAttrib, (void))                                                    \
    X(void, VertexAttribDivisor, (GLuint, GLuint))                                \
+   X(void, UniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat *))       \
    X(void, MultiDrawArrays, (GLenum, const GLint *, const GLsizei *, GLsizei))   \
    X(void, MultiDrawArraysIndirect, (GLenum, const void *, GLsizei, GLsizei))  \
    X(void, MultiDrawElementsIndirect, (GLenum, GLenum, const void *, GLsizei, GLsizei)) \
@@ -1103,6 +1104,121 @@ buffer_read_sources(void)
    p_glDeleteProgram(prog);
    p_glDeleteShader(shader);
    p_glDeleteBuffers(3, buffers);
+}
+
+/* GL's provoking vertex is the last of a triangle and WGSL's the first: the
+ * driver turns the indices, of each draw and then of the whole buffer. Every
+ * vertex but the provoking ones is white. Drawn often enough to get to the
+ * second, from an offset that is no multiple of three, and after a write that
+ * makes other vertices provoking. Then a varying that is the same at every
+ * vertex, which must cost no reordering. */
+extern uint64_t gex_wgpu_provoking_draws, gex_wgpu_provoking_whole;
+
+static void
+flat_varyings(void)
+{
+   static const char *vs =
+      "#version 330 core\n"
+      "layout(location = 0) in vec2 pos;\n"
+      "layout(location = 1) in vec3 tint;\n"
+      "flat out vec3 v_tint;\n"
+      "void main() { v_tint = tint; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+   static const char *fs =
+      "#version 330 core\n"
+      "flat in vec3 v_tint;\n"
+      "out vec4 color;\n"
+      "void main() { color = vec4(v_tint, 1.0); }\n";
+   static const char *vs_same =
+      "#version 330 core\n"
+      "layout(location = 0) in vec2 pos;\n"
+      "uniform mat3 turn;\n"
+      "out vec3 v_tint;\n"
+      "void main() {\n"
+      "   v_tint = normalize(turn * vec3(0.0, 1.0, 0.0));\n"
+      "   gl_Position = vec4(pos, 0.0, 1.0);\n"
+      "}\n";
+   static const char *fs_same =
+      "#version 330 core\n"
+      "in vec3 v_tint;\n"
+      "out vec4 color;\n"
+      "void main() { color = vec4(v_tint, 1.0); }\n";
+   static const int rgb[3][3] = { {255, 0, 0}, {0, 255, 0}, {0, 0, 255} };
+   static const int white[3][3] = { {255, 255, 255}, {255, 255, 255}, {255, 255, 255} };
+   static const int green[3][3] = { {0, 255, 0}, {0, 255, 0}, {0, 255, 0} };
+   float v[3 * 4 * 5];
+   for (int q = 0; q < 3; ++q) {
+      const float x0 = -1.0f + 2.0f * q / 3.0f, x1 = -1.0f + 2.0f * (q + 1) / 3.0f;
+      const float xy[8] = { x0, -1.0f, x1, -1.0f, x1, 1.0f, x0, 1.0f };
+      for (int i = 0; i < 4; ++i) {
+         float *o = v + (q * 4 + i) * 5;
+         o[0] = xy[i * 2];
+         o[1] = xy[i * 2 + 1];
+         for (int c = 0; c < 3; ++c)
+            o[2 + c] = i < 2 ? 1.0f : rgb[q][c] / 255.0f;
+      }
+   }
+   /* From 0, and the same from 7; then with vertices 0 and 1 last. */
+   static const GLushort idx[13] = { 0, 1, 2, 0, 2, 3, 9, 0, 1, 2, 0, 2, 3 };
+   static const GLushort other[13] = { 1, 2, 0, 2, 3, 0, 9, 1, 2, 0, 2, 3, 0 };
+   GLuint cmds[2][3 * 5];
+   for (int c = 0; c < 2; ++c)
+      for (int q = 0; q < 3; ++q) {
+         const GLuint cmd[5] = { 6, 1, c ? 7 : 0, q * 4, 0 };
+         memcpy(cmds[c] + q * 5, cmd, sizeof(cmd));
+      }
+   const GLuint flat = link_program(vs, fs, "flat varyings");
+   const GLuint same = link_program(vs_same, fs_same, "convergent varying");
+   GLuint vao = 0, bufs[3] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(3, bufs);
+   p_glBindBuffer(GL_ARRAY_BUFFER, bufs[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 20, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 20, (const void *)8);
+   p_glEnableVertexAttribArray(1);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(idx), idx, GL_STATIC_DRAW);
+   p_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, bufs[2]);
+   p_glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(cmds), cmds, GL_STATIC_DRAW);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 0, 1);
+   p_glUseProgram(flat);
+   char name[96];
+   for (int i = 0; i < 10; ++i) {
+      if (i == 5)
+         p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(other), other);
+      for (int c = 0; c < 2; ++c) {
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT,
+                                       (const void *)(uintptr_t)(sizeof(cmds[0]) * c),
+                                       3, 0);
+         snprintf(name, sizeof(name), "flat varyings draw %d from %d", i, c ? 7 : 0);
+         check_thirds(name, i < 5 ? rgb : white);
+      }
+   }
+   CHECK(gex_wgpu_provoking_draws > gex_wgpu_provoking_whole &&
+            gex_wgpu_provoking_whole,
+         "flat varyings: %d draws reordered, %d from a whole buffer",
+         (int)gex_wgpu_provoking_draws, (int)gex_wgpu_provoking_whole);
+   const uint64_t before = gex_wgpu_provoking_draws;
+   static const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+   p_glUseProgram(same);
+   p_glUniformMatrix3fv(p_glGetUniformLocation(same, "turn"), 1, GL_FALSE, identity);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, NULL, 3, 0);
+   check_thirds("convergent varying", green);
+   CHECK(gex_wgpu_provoking_draws == before, "convergent varying: %d draws reordered",
+         (int)(gex_wgpu_provoking_draws - before));
+   GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR, "flat varyings: GL error 0x%x", err);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(3, bufs);
+   p_glUseProgram(0);
+   p_glDeleteProgram(flat);
+   p_glDeleteProgram(same);
 }
 
 /* A buffer past WebGPU's default maxBufferSize of 256 MiB, which Sodium's
@@ -2638,7 +2754,8 @@ exercise(const char *label, int api, wink_surface *surface)
       norm16_filtering();
       raw_shadow_depth();
       buffer_read_sources();
-   large_buffers();
+      large_buffers();
+      flat_varyings();
    }
 
    p_glBindVertexArray(0);

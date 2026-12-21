@@ -231,8 +231,10 @@ static uint64_t gex_wgpu_flips_rows;
 /* The rest of the census, by the counters it reads. */
 static void gex_wgpu_draw_census(unsigned frames);
 /* Draws whose indices gex_wgpu_draw_provoking_last reordered, those of them it
- * had the indices of, and what draws from client indices uploaded. */
-static uint64_t gex_wgpu_provoking_draws, gex_wgpu_provoking_hits;
+ * had the indices of, those drawn from a whole reordered buffer, and what
+ * draws from client indices uploaded. */
+uint64_t gex_wgpu_provoking_draws, gex_wgpu_provoking_whole;
+static uint64_t gex_wgpu_provoking_hits;
 static uint64_t gex_wgpu_index_uploads, gex_wgpu_index_upload_bytes;
 /* Why gex_wgpu_flip_blit left a flipping blit to the other paths. */
 enum { GEX_FLIP_SAME, GEX_FLIP_SHAPE, GEX_FLIP_STATE, GEX_FLIP_FORMAT,
@@ -2360,6 +2362,18 @@ struct gex_wgpu_screen {
    unsigned local_encoders;
 };
 
+/* An index buffer of triangle lists with every triangle turned so that GL's
+ * provoking vertex comes first: one for each way the triangles can start,
+ * modulo three. See gex_wgpu_provoking_ib. */
+struct gex_wgpu_provoking_ib {
+   struct pipe_resource *turned[3];
+   /* The source's bytes_written the copies, and `rewritten`, are of. */
+   uint64_t writes;
+   unsigned index_size;
+   /* Bytes of the source's indices reordered a draw at a time since. */
+   uint64_t rewritten;
+};
+
 struct gex_wgpu_resource {
    struct pipe_resource base;
    WGPUTexture texture;
@@ -2455,6 +2469,8 @@ struct gex_wgpu_resource {
     * reused rather than reallocated every draw; rebuilt if the texture's
     * shape changes. See gex_wgpu_feedback_snapshot. */
    struct pipe_resource *feedback_copy;
+   /* gex_wgpu_provoking_ib's, for an index buffer drawn with flat varyings. */
+   struct gex_wgpu_provoking_ib *provoking_ib;
    WGPUTextureView feedback_copy_view;
    /* Which mip level feedback_copy holds. The snapshot is one level, and it
     * used to be level zero unconditionally -- correct for the case it was
@@ -21507,6 +21523,11 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
    if (gex->feedback_copy_view)
       wgpuTextureViewRelease(gex->feedback_copy_view);
    pipe_resource_reference(&gex->feedback_copy, NULL);
+   if (gex->provoking_ib) {
+      for (unsigned i = 0; i < 3; ++i)
+         pipe_resource_reference(&gex->provoking_ib->turned[i], NULL);
+      FREE(gex->provoking_ib);
+   }
    gex_wgpu_doom_buffer(gscreen, gex->packed_image_buffer);
    gex_wgpu_doom_buffer(gscreen, gex->packed_image_header);
    gex_wgpu_doom_texture(gscreen, gex->image_alias);
@@ -45130,6 +45151,113 @@ gex_wgpu_shader_has_flat_varying(const struct gex_wgpu_shader *shader)
    return false;
 }
 
+/* `info`'s index buffer with its triangles turned for the provoking vertex, or
+ * NULL to have this draw's indices reordered alone.
+ *
+ * Reordering a draw's own indices uploads them again every time it is drawn,
+ * and an uploaded list cannot carry a multi-draw's other commands as repeats:
+ * a shaderpack with a flat varying sent each of Sodium's ~800 chunk sections a
+ * frame through the whole draw path with ~14 KiB of indices. A buffer turned
+ * whole is drawn from as the application's is, with the same first index and
+ * base vertex.
+ *
+ * It costs a pass over the whole buffer whenever the application has written
+ * to it, so it is made once the draws since the last write have reordered as
+ * many bytes as it holds: at most twice the least either way could cost. */
+#define GEX_WGPU_PROVOKING_IB_MAX (64u << 20)
+
+static struct pipe_resource *
+gex_wgpu_provoking_ib(struct pipe_context *pipe,
+                      const struct pipe_draw_info *info,
+                      const struct pipe_draw_start_count_bias *draw,
+                      unsigned count)
+{
+   if (info->mode != MESA_PRIM_TRIANGLES || info->has_user_indices ||
+       info->primitive_restart ||
+       (info->index_size != 2 && info->index_size != 4))
+      return NULL;
+   struct pipe_resource *source = info->index.resource;
+   struct gex_wgpu_resource *gex = gex_resource(source);
+   /* bytes_written does not follow what a shader or a live mapping writes. */
+   if (gex->gpu_written || gex->persistent_usage ||
+       source->width0 > GEX_WGPU_PROVOKING_IB_MAX)
+      return NULL;
+   struct gex_wgpu_provoking_ib *ib = gex->provoking_ib;
+   if (!ib) {
+      ib = gex->provoking_ib = CALLOC_STRUCT(gex_wgpu_provoking_ib);
+      if (!ib)
+         return NULL;
+   }
+   if (ib->writes != gex->bytes_written || ib->index_size != info->index_size) {
+      for (unsigned i = 0; i < 3; ++i)
+         pipe_resource_reference(&ib->turned[i], NULL);
+      ib->writes = gex->bytes_written;
+      ib->index_size = info->index_size;
+      ib->rewritten = 0;
+   }
+   const unsigned phase = draw->start % 3;
+   if (ib->turned[phase])
+      return ib->turned[phase];
+   if (ib->rewritten < source->width0) {
+      ib->rewritten += (uint64_t)count * info->index_size;
+      return NULL;
+   }
+   ib->rewritten = 0;
+   const unsigned n = source->width0 / info->index_size;
+   struct pipe_transfer *transfer = NULL;
+   const void *src = pipe_buffer_map_range(pipe, source, 0, source->width0,
+                                           PIPE_MAP_READ, &transfer);
+   void *out = src ? MALLOC(source->width0) : NULL;
+   if (out) {
+      memcpy(out, src, source->width0);
+#define GEX_TURN(type)                                                      \
+      do {                                                                  \
+         const type *from = src;                                            \
+         type *to = out;                                                    \
+         for (unsigned i = phase; i + 3 <= n; i += 3) {                     \
+            to[i] = from[i + 2];                                            \
+            to[i + 1] = from[i];                                            \
+            to[i + 2] = from[i + 1];                                        \
+         }                                                                  \
+      } while (0)
+      if (info->index_size == 2)
+         GEX_TURN(uint16_t);
+      else
+         GEX_TURN(uint32_t);
+#undef GEX_TURN
+   }
+   if (transfer)
+      pipe_buffer_unmap(pipe, transfer);
+   if (!out)
+      return NULL;
+   ib->turned[phase] = pipe_buffer_create_with_data(
+      pipe, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_IMMUTABLE, source->width0, out);
+   FREE(out);
+   return ib->turned[phase];
+}
+
+/* The armed first command is about to be drawn, one level deeper, from
+ * `turned` in place of `source`: so can the rest, if their triangles start in
+ * the same place modulo three. */
+static void
+gex_wgpu_repeat_retarget(struct gex_wgpu_context *ctx,
+                         const struct pipe_resource *source,
+                         struct pipe_resource *turned)
+{
+   if (!ctx->repeat.armed || ctx->repeat.index != source ||
+       ctx->repeat.depth != ctx->draw_depth)
+      return;
+   for (unsigned i = 1; i < ctx->repeat.count; ++i) {
+      if (ctx->repeat.cmds[i].first_index % 3 !=
+          ctx->repeat.cmds[0].first_index % 3) {
+         ctx->repeat.armed = false;
+         return;
+      }
+   }
+   ctx->repeat.index = turned;
+   ctx->repeat.depth = ctx->draw_depth + 1;
+}
+
 /* GL's default provoking vertex, which WGSL cannot name.
  *
  * A flat-shaded primitive takes its value from one vertex, and GL's default
@@ -45191,6 +45319,18 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    unsigned count = draw->count;
    if (!u_trim_pipe_prim(info->mode, &count) || count == 0)
       return true;   /* fewer vertices than one primitive: nothing to draw */
+   struct pipe_resource *turned = gex_wgpu_provoking_ib(pipe, info, draw, count);
+   if (turned) {
+      struct pipe_draw_info whole = *info;
+      whole.index.resource = turned;
+      gex_wgpu_repeat_retarget(ctx, info->index.resource, turned);
+      ctx->provoking_rewritten = true;
+      ++gex_wgpu_provoking_draws;
+      ++gex_wgpu_provoking_whole;
+      gex_wgpu_draw_vbo(pipe, &whole, drawid_offset, NULL, draw, 1);
+      ctx->provoking_rewritten = false;
+      return true;
+   }
    /* A cache hit skips the whole rewrite, and with it the index-buffer map
     * that is most of its cost. Keyed on everything the output depends on,
     * including how many bytes have ever been written to the source buffer --
@@ -47956,13 +48096,15 @@ gex_wgpu_draw_census(unsigned frames)
 
    GEX_SINCE(rewrites, gex_wgpu_provoking_draws);
    GEX_SINCE(rewrite_hits, gex_wgpu_provoking_hits);
+   GEX_SINCE(rewrite_whole, gex_wgpu_provoking_whole);
    GEX_SINCE(uploads, gex_wgpu_index_uploads);
    GEX_SINCE(upload_bytes, gex_wgpu_index_upload_bytes);
    if (rewrites || uploads)
       log_dbg("frame: %.1f draws with indices reordered for flat shading "
-              "(%.1f from the cache; GEX_WGPU_NO_PROVOKING=1 leaves them); "
+              "(%.1f from the cache, %.1f from a reordered buffer; "
+              "GEX_WGPU_NO_PROVOKING=1 leaves them); "
               "indices uploaded for %.1f draws, %.1f KiB\n",
-              rewrites / f, rewrite_hits / f, uploads / f,
+              rewrites / f, rewrite_hits / f, rewrite_whole / f, uploads / f,
               upload_bytes / 1024.0 / f);
 
    GEX_SINCE(scans, gex_wgpu_persist_calls);
