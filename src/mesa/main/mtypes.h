@@ -2431,6 +2431,8 @@ struct gl_shared_state
    simple_mtx_t Mutex;		   /**< for thread safety */
    GLint RefCount;			   /**< Reference count */
    bool DisplayListsAffectGLThread;
+   /* More than one context has had this state. */
+   bool EverShared;
 
    struct list_head Contexts;   /**< gl_context objects */
    struct set ReleaseResources; /**< in use by some context */

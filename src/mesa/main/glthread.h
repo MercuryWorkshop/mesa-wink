@@ -241,6 +241,21 @@ enum glthread_name_kind {
    GLTHREAD_NAME_KINDS,
 };
 
+/* The kinds of name an application may make up outside the core profile, by
+ * binding it: what glGen* and glCreate* gave out, a bit each, until it uses
+ * one they did not. */
+enum glthread_name_space {
+   GLTHREAD_TEXTURE_NAMES,
+   GLTHREAD_FRAMEBUFFER_NAMES,
+   GLTHREAD_RENDERBUFFER_NAMES,
+   GLTHREAD_NAME_SPACES,
+};
+struct glthread_given_names {
+   uint32_t *bits;
+   unsigned words;
+   bool made_up;
+};
+
 #define GLTHREAD_NAME_REFILL 32
 struct glthread_name_pool {
    GLuint names[2 * GLTHREAD_NAME_REFILL];
@@ -289,6 +304,7 @@ struct glthread_state
    /* WINK_ASYNC_NAMES (glthread.c): names reserved on the driver thread, not
     * yet handed out. */
    struct glthread_name_pool name_pools[GLTHREAD_NAME_KINDS];
+   struct glthread_given_names given_names[GLTHREAD_NAME_SPACES];
    /* WINK_ASYNC_BUFFERS (glthread.c): names CreateBuffers handed out that have
     * had no storage yet. */
    GLuint fresh_names[16];
@@ -484,6 +500,12 @@ bool _mesa_glthread_remote_CreateTextures(struct gl_context *ctx, GLenum target,
                                           GLsizei n, GLuint *names);
 void _mesa_glthread_remote_forget_names(struct gl_context *ctx, uint32_t kinds,
                                         GLsizei n, const GLuint *names);
+/* glGen* or glCreate* gave these out, and an application binds this one. */
+void _mesa_glthread_remote_given_names(struct gl_context *ctx,
+                                       enum glthread_name_kind kind, GLsizei n,
+                                       const GLuint *names);
+void _mesa_glthread_remote_use_name(struct gl_context *ctx,
+                                    enum glthread_name_space space, GLuint name);
 /* WINK_GETERROR_NOWAIT: storage of this size is about to be queued. */
 void _mesa_glthread_remote_note_texture(struct gl_context *ctx, int64_t width,
                                         int64_t height, int64_t depth);

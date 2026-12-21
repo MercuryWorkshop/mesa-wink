@@ -87,6 +87,14 @@ remote_deletes = {
     'DeleteRenderbuffers': ['GEN_RENDERBUFFERS'],
     'DeleteSamplers': ['GEN_SAMPLERS', 'NEW_SAMPLERS'],
 }
+# What may make an object of a name the application made up: binding it, and
+# EXT_direct_state_access.
+remote_uses = re.compile(r'Bind(Texture|Framebuffer|Renderbuffer)$|.*EXT$')
+remote_name_spaces = {
+    'texture': 'GLTHREAD_TEXTURE_NAMES',
+    'framebuffer': 'GLTHREAD_FRAMEBUFFER_NAMES',
+    'renderbuffer': 'GLTHREAD_RENDERBUFFER_NAMES',
+}
 # What makes storage, for WINK_GETERROR_NOWAIT.
 remote_storage = re.compile(
     r'(Compressed)?(Multi)?Tex(ture)?(Image|Storage)[123]D(Multisample)?(EXT)?$|'
@@ -195,6 +203,11 @@ class PrintCode(gl_XML.gl_print_base):
                 out('return {0};'.format(call))
             else:
                 out('{0};'.format(call))
+                if func.name in remote_names:
+                    out('_mesa_glthread_remote_given_names(ctx, {0}, {1});'.format(
+                        remote_names[func.name], args))
+                if func.name == 'CreateTextures':
+                    out('_mesa_glthread_remote_given_names(ctx, GLTHREAD_NEW_TEXTURES_2D, n, textures);')
                 if func.marshal_call_after:
                     out(func.marshal_call_after)
                 out('return;')
@@ -210,6 +223,11 @@ class PrintCode(gl_XML.gl_print_base):
                 ' | '.join('BITFIELD_BIT(GLTHREAD_{0})'.format(k)
                            for k in remote_deletes[func.name]),
                 params[0], params[1]))
+        if remote_uses.match(func.name):
+            for p in func.parameterIterator():
+                if p.name in remote_name_spaces and p.type_string() == 'GLuint':
+                    notes.append('_mesa_glthread_remote_use_name(ctx, {0}, {1});'.format(
+                        remote_name_spaces[p.name], p.name))
         if remote_storage.match(func.name):
             notes.append('_mesa_glthread_remote_note_texture(ctx, {0});'.format(
                 ', '.join(p if p in params else '1' for p in ('width', 'height', 'depth'))))

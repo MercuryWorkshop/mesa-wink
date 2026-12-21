@@ -465,6 +465,8 @@ _mesa_reference_shared_state(struct gl_context *ctx,
       /* reference new state */
       simple_mtx_lock(&state->Mutex);
       state->RefCount++;
+      if (state->RefCount > 1)
+         state->EverShared = true;
       *ptr = state;
       simple_mtx_unlock(&state->Mutex);
    }

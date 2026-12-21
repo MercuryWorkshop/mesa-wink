@@ -1113,8 +1113,11 @@ _mesa_glthread_remote_forget_buffers(struct gl_context *ctx, GLsizei n,
  * application never saw; a reserved glCreate* name has its object already, as
  * the driver's glCreate* made it.
  *
- * Only the core profile, but for buffers: elsewhere an application may use
- * names it made up, and one of those could be a name reserved here. */
+ * Outside the core profile an application may make up names of textures,
+ * framebuffers and renderbuffers, and one of those could be a name reserved
+ * here. So there each name given out is noted, and the first use of any other
+ * ends the reserving of that kind: whatever was reserved is never given out.
+ * That is one context's view, so contexts that share objects don't reserve. */
 struct glthread_names {
    GLsizei n;
    enum glthread_name_kind kind;
@@ -1234,6 +1237,86 @@ glthread_names_free(struct glthread_state *glthread)
       pool->refill = NULL;
       pool->count = 0;
    }
+   for (unsigned i = 0; i < GLTHREAD_NAME_SPACES; ++i) {
+      free(glthread->given_names[i].bits);
+      glthread->given_names[i] = (struct glthread_given_names){0};
+   }
+}
+
+static int
+glthread_name_space(enum glthread_name_kind kind)
+{
+   switch (kind) {
+   case GLTHREAD_GEN_TEXTURES:
+   case GLTHREAD_NEW_TEXTURES_2D:
+   case GLTHREAD_NEW_TEXTURES_2D_ARRAY:
+   case GLTHREAD_NEW_TEXTURES_3D:
+   case GLTHREAD_NEW_TEXTURES_CUBE:
+      return GLTHREAD_TEXTURE_NAMES;
+   case GLTHREAD_GEN_FRAMEBUFFERS:
+   case GLTHREAD_NEW_FRAMEBUFFERS:
+      return GLTHREAD_FRAMEBUFFER_NAMES;
+   case GLTHREAD_GEN_RENDERBUFFERS:
+      return GLTHREAD_RENDERBUFFER_NAMES;
+   default:
+      return -1;
+   }
+}
+
+static void
+glthread_names_made_up(struct glthread_given_names *given)
+{
+   given->made_up = true;
+   free(given->bits);
+   given->bits = NULL;
+   given->words = 0;
+}
+
+void
+_mesa_glthread_remote_given_names(struct gl_context *ctx,
+                                  enum glthread_name_kind kind, GLsizei n,
+                                  const GLuint *names)
+{
+   const int space = glthread_name_space(kind);
+   if (ctx->API == API_OPENGL_CORE || space < 0 || !names)
+      return;
+   struct glthread_given_names *given = &ctx->GLThread.given_names[space];
+   for (GLsizei i = 0; i < n && !given->made_up; ++i) {
+      const unsigned word = names[i] / 32;
+      if (word >= given->words) {
+         /* The driver gives the lowest free names, so this stays small. */
+         const unsigned words = MAX2(word + 1, MAX2(given->words * 2, 32));
+         uint32_t *bits = names[i] < (1u << 24) ? realloc(given->bits, words * 4) : NULL;
+         if (!bits) {
+            glthread_names_made_up(given);
+            return;
+         }
+         memset(bits + given->words, 0, (words - given->words) * 4);
+         given->bits = bits;
+         given->words = words;
+      }
+      given->bits[word] |= BITFIELD_BIT(names[i] % 32);
+   }
+}
+
+void
+_mesa_glthread_remote_use_name(struct gl_context *ctx,
+                               enum glthread_name_space space, GLuint name)
+{
+   struct glthread_given_names *given = &ctx->GLThread.given_names[space];
+   if (!name || given->made_up || ctx->API == API_OPENGL_CORE)
+      return;
+   if (name / 32 >= given->words ||
+       !(given->bits[name / 32] & BITFIELD_BIT(name % 32)))
+      glthread_names_made_up(given);
+}
+
+static bool
+glthread_may_reserve(const struct gl_context *ctx, enum glthread_name_kind kind)
+{
+   const int space = glthread_name_space(kind);
+   return ctx->API == API_OPENGL_CORE || space < 0 ||
+          (!ctx->GLThread.given_names[space].made_up && !ctx->Shared->EverShared);
 }
 
 bool
@@ -1247,7 +1330,7 @@ _mesa_glthread_remote_names(struct gl_context *ctx,
        glthread->inside_begin_end ||
        u_thread_is_self(glthread->driver_thread) ||
        (kind != GLTHREAD_GEN_BUFFERS &&
-        (!glthread_async_names() || ctx->API != API_OPENGL_CORE)))
+        (!glthread_async_names() || !glthread_may_reserve(ctx, kind))))
       return false;
    glthread_names_collect(glthread, pool, false);
    if (pool->count < (unsigned)n) {
@@ -1263,6 +1346,7 @@ _mesa_glthread_remote_names(struct gl_context *ctx,
    memmove(pool->names, pool->names + n, pool->count * sizeof(GLuint));
    if (pool->count <= GLTHREAD_NAME_REFILL / 2 && !pool->refill)
       glthread_names_ask(ctx, kind);
+   _mesa_glthread_remote_given_names(ctx, kind, n, names);
    return true;
 }
 
@@ -1288,8 +1372,15 @@ _mesa_glthread_remote_forget_names(struct gl_context *ctx, uint32_t kinds,
                                    GLsizei n, const GLuint *names)
 {
    struct glthread_state *glthread = &ctx->GLThread;
-   if (!names)
+   if (!names || n <= 0)
       return;
+   const int space = glthread_name_space(ffs(kinds) - 1);
+   if (space >= 0) {
+      struct glthread_given_names *given = &glthread->given_names[space];
+      for (GLsizei i = 0; i < n; ++i)
+         if (names[i] / 32 < given->words)
+            given->bits[names[i] / 32] &= ~BITFIELD_BIT(names[i] % 32);
+   }
    u_foreach_bit(kind, kinds) {
       struct glthread_name_pool *pool = &glthread->name_pools[kind];
       glthread_names_collect(glthread, pool, false);
