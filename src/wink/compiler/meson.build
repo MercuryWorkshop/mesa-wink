@@ -20,6 +20,7 @@ libwink_compiler = static_library(
   files(
     'gex_wgpu_nir.c',
     'gex_wgpu_tint.cpp',
+    'wink_log.c',
     join_paths(wink_ntv_dir, 'nir_to_spirv.c'),
     join_paths(wink_ntv_dir, 'spirv_builder.c'),
   ),

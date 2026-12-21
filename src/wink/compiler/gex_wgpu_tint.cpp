@@ -3,6 +3,7 @@
  * this translation step only converts valid SPIR-V to valid WGSL.
  */
 #include "gex_wgpu_tint.h"
+#include "wink_log.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -402,20 +403,20 @@ translate_here(const uint32_t *words, size_t word_count, char **error_out)
          if (from_ir == tint::Success)
             program = std::move(from_ir.Get());
          else if (getenv("GEX_WGPU_UNIFORM_LOG"))
-            fprintf(stderr, "gex-wgpu: the IR reader's module not a program: %s\n", from_ir.Failure().reason.c_str());
+            log_dbg("the IR reader's module not a program: %s\n", from_ir.Failure().reason.c_str());
       } else if (getenv("GEX_WGPU_UNIFORM_LOG")) {
-         fprintf(stderr, "gex-wgpu: the IR reader refused it too: %s\n", ir.Failure().reason.c_str());
+         log_dbg("the IR reader refused it too: %s\n", ir.Failure().reason.c_str());
       }
    }
    if (!program.IsValid() && only_barrier_uniformity(program.Diagnostics())) {
       if (getenv("GEX_WGPU_UNIFORM_LOG"))
-         fprintf(stderr, "gex-wgpu: barriers made uniform, for: %s\n", program.Diagnostics().Str().c_str());
+         log_dbg("barriers made uniform, for: %s\n", program.Diagnostics().Str().c_str());
       std::string why;
       tint::Program rewritten = make_barriers_uniform(program, &why);
       if (rewritten.IsValid())
          program = std::move(rewritten);
       else if (getenv("GEX_WGPU_UNIFORM_LOG"))
-         fprintf(stderr, "gex-wgpu: barriers not made uniform: %s\n", why.c_str());
+         log_dbg("barriers not made uniform: %s\n", why.c_str());
    }
    if (!program.IsValid()) {
       /* The module Tint would not read, as hex, so it can be disassembled.
@@ -431,7 +432,7 @@ translate_here(const uint32_t *words, size_t word_count, char **error_out)
       static bool dumped = false;
       if (!dumped && word_count < 20000) {
          dumped = true;
-         fprintf(stderr, "gex-wgpu: rejected SPIR-V (%zu words) hex follows\n",
+         log_dbg("rejected SPIR-V (%zu words) hex follows\n",
                  word_count);
          std::string hex;
          hex.reserve(word_count * 8 + 1);
@@ -446,8 +447,8 @@ translate_here(const uint32_t *words, size_t word_count, char **error_out)
             }
          }
          for (size_t at = 0; at < hex.size(); at += 160)
-            fprintf(stderr, "SPIRVHEX %s\n", hex.substr(at, 160).c_str());
-         fprintf(stderr, "gex-wgpu: rejected SPIR-V hex ends\n");
+            log_dbg("SPIRVHEX %s\n", hex.substr(at, 160).c_str());
+         log_dbg("rejected SPIR-V hex ends\n");
       }
       set_error(error_out, "Tint rejected SPIR-V: " + program.Diagnostics().Str());
       return nullptr;
@@ -458,7 +459,7 @@ translate_here(const uint32_t *words, size_t word_count, char **error_out)
       if (fetched.IsValid())
          program = std::move(fetched);
       else if (!fetched.Diagnostics().IsEmpty())
-         fprintf(stderr, "gex-wgpu: framebuffer fetch not made: %s\n", fetched.Diagnostics().Str().c_str());
+         log_dbg("framebuffer fetch not made: %s\n", fetched.Diagnostics().Str().c_str());
    }
    auto generated = tint::wgsl::writer::Generate(program, {});
    if (generated != tint::Success) {
@@ -481,7 +482,7 @@ translate_here(const uint32_t *words, size_t word_count, char **error_out)
       }
       if (budget > 0) {
          --budget;
-         fprintf(stderr, "==== gex WGSL (%zu bytes) ====\n%s==== end ====\n",
+         log_dbg("==== gex WGSL (%zu bytes) ====\n%s==== end ====\n",
                  generated.Get().wgsl.size(), generated.Get().wgsl.c_str());
       }
    }

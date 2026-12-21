@@ -23,6 +23,7 @@ while IFS= read -r line; do flags+=("$line"); done < "$pkg/wink.rsp"
 extra=()
 [ "$variant" = mt ] && extra+=(-sPTHREAD_POOL_SIZE=4)
 
+pids=()
 for t in wvk_smoke wvk_draw; do
   "$emcc" -O2 -I"$pkg/include" -I"$MESA/include" -I"$out/shaders" -Dmain=wvk_test_main \
     "$TESTS/$t.c" "$HERE/main.c" "$HERE/publish.c" "$out/shim.c" \
@@ -32,7 +33,9 @@ for t in wvk_smoke wvk_draw; do
     -sENVIRONMENT=web,worker --no-entry \
     -sEXPORTED_FUNCTIONS=_wvk_browser_main,_malloc,_free \
     -sINITIAL_MEMORY=128MB -sALLOW_MEMORY_GROWTH=1 -sASSERTIONS=1 --profiling-funcs \
-    -o "$out/$t.js"
+    -o "$out/$t.js" &
+  pids+=($!)
 done
+for p in "${pids[@]}"; do wait "$p"; done
 cp "$HERE/vk.html" "$out/vk.html"
 echo "$out/vk.html"

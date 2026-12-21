@@ -611,7 +611,7 @@ begin_counters(struct wvk_cmd_buffer *cmd, struct wvk_query_pool *pool, uint32_t
    struct wvk_replay *replay = cmd->replay;
    struct wvk_device *dev = replay->dev;
    if (replay->counter_query_count == WVK_COUNTER_QUERIES) {
-      mesa_logw_once("wvk: more than %u counted queries at once", WVK_COUNTER_QUERIES);
+      mesa_logw_once("more than %u counted queries at once", WVK_COUNTER_QUERIES);
       return;
    }
    WGPUBuffer counters = wvk_replay_counters(replay);
@@ -732,12 +732,12 @@ wvk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool
       return;
    }
    if (!replay->query_set) {
-      mesa_logw_once("wvk: an occlusion query without a query set reads as visible");
+      mesa_logw_once("an occlusion query without a query set reads as visible");
       replay->active_query = (struct wvk_pass_query){ pool, query, UINT32_MAX };
       return;
    }
    if (replay->query_next >= WVK_QUERY_SET_SIZE) {
-      mesa_logw_once("wvk: more than %u occlusion queries in a submit", WVK_QUERY_SET_SIZE);
+      mesa_logw_once("more than %u occlusion queries in a submit", WVK_QUERY_SET_SIZE);
       replay->active_query = (struct wvk_pass_query){ pool, query, UINT32_MAX };
       return;
    }
@@ -847,7 +847,7 @@ wvk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stag
       replay->timestamp_resolve = wgpuDeviceCreateBuffer(dev->wgpu, &bd);
    }
    if (replay->timestamp_next >= WVK_TIMESTAMP_SET_SIZE) {
-      mesa_logw_once("wvk: more than %u timestamps in a submit", WVK_TIMESTAMP_SET_SIZE);
+      mesa_logw_once("more than %u timestamps in a submit", WVK_TIMESTAMP_SET_SIZE);
       return;
    }
    const uint32_t slot = replay->timestamp_next++;

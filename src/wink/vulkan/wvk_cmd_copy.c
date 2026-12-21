@@ -2057,7 +2057,7 @@ clear_by_fill(struct wvk_cmd_buffer *cmd, struct wvk_image *image, const VkClear
    const enum pipe_format format = vk_format_to_pipe_format(image->vk.format);
    const uint32_t bpp = util_format_get_blocksize(format);
    if (util_format_is_compressed(format) || bpp > 16) {
-      mesa_logw_once("wvk: clearing %s is not supported", util_format_short_name(format));
+      mesa_logw_once("clearing %s is not supported", util_format_short_name(format));
       return;
    }
    uint8_t texel[16] = { 0 };
@@ -2145,7 +2145,7 @@ clear_ranges(struct wvk_cmd_buffer *cmd, struct wvk_image *image, const VkClearC
       if (color)
          clear_by_fill(cmd, image, color, range_count, ranges);
       else
-         mesa_logw_once("wvk: clearing a depth-stencil format WebGPU does not render to");
+         mesa_logw_once("clearing a depth-stencil format WebGPU does not render to");
       return;
    }
    for (uint32_t r = 0; r < range_count; ++r) {

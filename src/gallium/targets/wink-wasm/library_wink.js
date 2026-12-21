@@ -34,6 +34,9 @@ var LibraryWink = {
     waiting: [],
     lost: false,
     errors: 0,
+    followers: 0,
+    followersDelay: 0,
+    followersTimer: 0,
 
     // The main thread's runner. `pending` is made on first use: a library
     // object is written out as a literal, and a Set does not survive that.
@@ -183,8 +186,26 @@ var LibraryWink = {
         if (typeof have[down] != 'number') continue;
         requiredLimits[down] = Math.max(have[down], WINK.limitsDown[down]);
       }
-      if (short.length) err('wink: adapter limits below what the driver can use: ' + short.join(', '));
+      if (short.length) console.debug('wink: adapter limits below what the driver can use: ' + short.join(', '));
       return {'requiredFeatures': requiredFeatures, 'requiredLimits': requiredLimits};
+    },
+
+    // One mistake makes every object made from it invalid, and each use of
+    // those an error of its own, a frame or more long: the first of these is
+    // printed, and then how many there were, ever less often. What is left
+    // of the 32 is for mistakes.
+    report: function (message) {
+      if (!/ is invalid due to a previous error/.test(message)) {
+        if (WINK.errors++ < 32) err('wink: WebGPU error: ' + message);
+        return;
+      }
+      if (!WINK.followers++) err('wink: WebGPU error: ' + message);
+      if (WINK.followersTimer) return;
+      WINK.followersDelay = (WINK.followersDelay || 500) * 2;
+      WINK.followersTimer = setTimeout(function () {
+        WINK.followersTimer = 0;
+        err('wink: ' + WINK.followers + ' WebGPU errors so far of objects invalid due to a previous error');
+      }, WINK.followersDelay);
     },
 
     adopt: function (device) {
@@ -196,7 +217,7 @@ var LibraryWink = {
         WINK.wakeAll();
       });
       device['addEventListener']('uncapturederror', function (e) {
-        if (WINK.errors++ < 32) err('wink: WebGPU error: ' + e['error']['message']);
+        WINK.report(e['error']['message']);
       });
       return WebGPU.importJsDevice(device);
     },

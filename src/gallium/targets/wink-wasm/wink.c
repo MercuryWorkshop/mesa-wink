@@ -51,6 +51,7 @@
 #include "util/u_debug.h"
 #include <assert.h>
 #include "gex_wgpu_public.h"
+#include "wink_log.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -1364,7 +1365,7 @@ maybe_capture(struct st_context *st, struct pipe_resource *back)
       }
       free(row);
       fclose(f);
-      fprintf(stderr, "wink: swap %" PRIu64 " written to %s\n", swaps, path);
+      log_dbg("swap %" PRIu64 " written to %s\n", swaps, path);
    }
    if (data)
       pipe_texture_unmap(st->pipe, transfer);
@@ -1486,7 +1487,7 @@ wink_swap_buffers(wink_surface *s)
       if (++swaps % 240 == 0) {
          char why[640];
          uint64_t waits, copies;
-         _mesa_glthread_remote_census(why, sizeof(why), &waits, &copies);
+         _mesa_glthread_remote_census(why, sizeof(why), 240, &waits, &copies);
          const uint64_t uploads = _mesa_glthread_remote_uploads;
          const uint64_t upload_kib = _mesa_glthread_remote_upload_bytes >> 10;
          _mesa_glthread_remote_uploads = 0;
@@ -1499,18 +1500,19 @@ wink_swap_buffers(wink_surface *s)
          const uint64_t full_ns = tls_current->st->ctx->GLThread.queue.full_wait_ns;
          const uint64_t readbacks = gex_wgpu_readbacks;
          const uint64_t kicks = tls_current->st->ctx->GLThread.queue.kicks;
-         fprintf(stderr, "wink: the GL thread waited for the main thread %.1f "
-                 "times a frame over 240 frames (%s, in ms all told); %.1f client-array draws "
-                 "and %.1f big buffer uploads (%" PRIu64 " KiB in all) a frame "
-                 "copied instead, %u read live; blocked %.2f ms a frame on the "
+         log_dbg("frame: %.1f waits for the main thread (%s); %.2f ms on the "
                  "swap, %.2f on a full queue of %d batches; %.2f GPU readbacks "
-                 "and %.1f wakeups a frame on main\n", waits / 240.0,
-                 why[0] ? why : "none", copies / 240.0, uploads / 240.0,
-                 upload_kib, _mesa_glthread_remote_unmatched,
+                 "and %.1f wakeups on main\n", waits / 240.0,
+                 why[0] ? why : "none",
                  swap_wait_ns / 240.0 / 1e6, (full_ns - last_full_ns) / 240.0 / 1e6,
                  (int)tls_current->st->ctx->GLThread.queue.max_jobs + 2,
                  (readbacks - last_readbacks) / 240.0,
                  (kicks - last_kicks) / 240.0);
+         if (copies || uploads)
+            log_dbg("frame: copied rather than waited for: %.1f client-array "
+                    "draws (%u read live so far), %.1f big uploads of %.1f KiB\n",
+                    copies / 240.0, _mesa_glthread_remote_unmatched,
+                    uploads / 240.0, upload_kib / 240.0);
          /* WINK_ASYNC_FENCE (glthread.c): ClientWaitSync answered here, with no
           * round trip: the fence already signalled, waited for, or timed out. */
          static uint64_t last_fences[3];
@@ -1519,10 +1521,10 @@ wink_swap_buffers(wink_surface *s)
             fences[f] = _mesa_glthread_remote_fences[f] - last_fences[f];
             last_fences[f] = _mesa_glthread_remote_fences[f];
          }
-         fprintf(stderr, "wink: ClientWaitSync answered on the GL thread %.2f "
-                 "already signalled, %.2f waited for, %.2f timed out a frame "
-                 "over 240 frames (WINK_ASYNC_FENCE)\n", fences[0] / 240.0,
-                 fences[1] / 240.0, fences[2] / 240.0);
+         if (fences[0] || fences[1] || fences[2])
+            log_dbg("frame: ClientWaitSync %.2f already signalled, %.2f waited "
+                    "for, %.2f timed out (WINK_ASYNC_FENCE)\n", fences[0] / 240.0,
+                    fences[1] / 240.0, fences[2] / 240.0);
          /* WINK_LOCAL_GETERROR, WINK_ASYNC_BUFFERS, WINK_ASYNC_MAP
           * (glthread.c). */
          static uint64_t last_answers[9];
@@ -1531,18 +1533,20 @@ wink_swap_buffers(wink_surface *s)
             answers[f] = _mesa_glthread_remote_answers[f] - last_answers[f];
             last_answers[f] = _mesa_glthread_remote_answers[f];
          }
-         fprintf(stderr, "wink: GetError answered on the GL thread %.2f and "
-                 "asked of main %.2f a frame; CreateBuffers %.2f and "
-                 "BufferStorage %.2f a frame queued (%.2f known error-free); "
-                 "MapNamedBufferRange answered on the GL thread %.2f a frame, "
-                 "%llu of those not the driver's (must be 0); GetError "
-                 "answered without waiting %.2f a frame, %llu errors that "
-                 "answer hid, over 240 frames (WINK_LOCAL_GETERROR, "
-                 "WINK_ASYNC_BUFFERS, WINK_ASYNC_MAP, WINK_GETERROR_NOWAIT)\n",
-                 answers[0] / 240.0, answers[1] / 240.0, answers[2] / 240.0,
-                 answers[3] / 240.0, answers[4] / 240.0, answers[5] / 240.0,
-                 (unsigned long long)answers[6], answers[7] / 240.0,
-                 (unsigned long long)answers[8]);
+         if (answers[0] || answers[1] || answers[2] || answers[3] ||
+             answers[5] || answers[7])
+            log_dbg("frame: without asking main: GetError %.2f (asked %.2f), "
+                    "CreateBuffers %.2f, BufferStorage %.2f (%.2f known "
+                    "error-free), MapNamedBufferRange %.2f, GetError presumed "
+                    "%.2f\n", answers[0] / 240.0, answers[1] / 240.0,
+                    answers[2] / 240.0, answers[3] / 240.0, answers[4] / 240.0,
+                    answers[5] / 240.0, answers[7] / 240.0);
+         /* Neither should happen. */
+         if (answers[6] || answers[8])
+            log_wrn("over 240 frames: %llu maps answered with what was not the "
+                    "driver's (WINK_ASYNC_MAP), %llu GL errors hidden "
+                    "(WINK_GETERROR_NOWAIT)\n", (unsigned long long)answers[6],
+                    (unsigned long long)answers[8]);
          gex_wgpu_call_census(240);
          swap_wait_ns = 0;
          last_full_ns = full_ns;
@@ -1929,11 +1933,11 @@ wink_vk_census(void)
       if (len < sizeof(line) - 64)
          len += snprintf(line + len, sizeof(line) - len, "%s%s %.2f", len ? ", " : "", wink_vk_rpc_names[i], calls / (double)presents);
    }
-   fprintf(stderr, "wink: Vulkan waited for the main thread %.2f times a frame over %u presents (%s); %.2f submits and "
+   log_dbg("Vulkan waited for the main thread %.2f times a frame over %u presents (%s); %.2f submits and "
            "%.2f presents a frame queued without waiting\n", total / (double)presents, presents, len ? line : "none",
            __atomic_exchange_n(&wink_vk_async_submits, 0, __ATOMIC_RELAXED) / (double)presents,
            __atomic_exchange_n(&wink_vk_async_presents, 0, __ATOMIC_RELAXED) / (double)presents);
-   fprintf(stderr, "wink: Vulkan slept %.2f ms a frame in %.2f waits a frame for the GPU to finish a submit, over %u "
+   log_dbg("Vulkan slept %.2f ms a frame in %.2f waits a frame for the GPU to finish a submit, over %u "
            "presents; %.2f submits a frame finished ahead of WebGPU reporting them done (WINK_VK_GPU_LAG)\n",
            __atomic_exchange_n(&wvk_worker_wait_ns, 0, __ATOMIC_RELAXED) / 1e6 / presents,
            __atomic_exchange_n(&wvk_worker_waits, 0, __ATOMIC_RELAXED) / (double)presents, presents,

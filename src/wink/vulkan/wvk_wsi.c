@@ -173,7 +173,7 @@ open_xlib_display(void)
    if (xlib_display)
       xlib_get_geometry = dlsym(x11, "XGetGeometry");
    else
-      mesa_loge("wvk: no Xlib display, for X windows Dawn has no XCB surfaces of");
+      mesa_loge("no Xlib display, for X windows Dawn has no XCB surfaces of");
    mtx_init(&xlib_lock, mtx_plain);
 }
 
@@ -454,7 +454,7 @@ wvk_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice, VkS
    if (surface->wgpu && !have_caps)
       return VK_ERROR_SURFACE_LOST_KHR;
    if (have_caps && !(caps.usages & WGPUTextureUsage_CopyDst))
-      mesa_logw("wvk: the surface cannot be copied to, which presenting needs");
+      mesa_logw("the surface cannot be copied to, which presenting needs");
 
    const uint32_t max_dim = pdev->limits.maxTextureDimension2D;
    *pSurfaceCapabilities = (VkSurfaceCapabilitiesKHR){
@@ -781,7 +781,7 @@ wvk_CreateSwapchainKHR(VkDevice _device, const VkSwapchainCreateInfoKHR *pCreate
    surface->swapchain = sc;
 
    if (getenv("WINK_VK_CENSUS"))
-      fprintf(stderr, "wvk: swapchain %ux%u, %u images, %s%s\n", sc->extent.width, sc->extent.height, sc->image_count,
+      log_dbg("swapchain %ux%u, %u images, %s%s\n", sc->extent.width, sc->extent.height, sc->image_count,
               vk_PresentModeKHR_to_str(sc->present_mode), sc->fifo ? " (waits for the display)" : "");
    *pSwapchain = wvk_swapchain_to_handle(sc);
    return VK_SUCCESS;
@@ -1035,7 +1035,7 @@ maybe_capture(struct wvk_device *dev, struct wvk_swapchain *sc, struct wvk_image
       }
       free(row);
       fclose(f);
-      mesa_logi("wvk: present %" PRIu64 " written to %s", presents, path);
+      mesa_logi("present %" PRIu64 " written to %s", presents, path);
    }
    if (mapped)
       wgpuBufferUnmap(buffer);

@@ -5,6 +5,8 @@
  * their semantic families have tests.  The direct Gallium smoke test exercises
  * real WebGPU resources without allowing st/mesa to infer unsupported GL.
  */
+#define WINK_LOG_TAG "wink-gl"
+#include "wink_log.h"
 #include "gex_wgpu_public.h"
 #include "gex_wgpu_nir.h"
 #include "gex_wgpu_tint.h"
@@ -226,6 +228,12 @@ uint64_t gex_wgpu_flip_draws;
 extern uint64_t gex_wgpu_repeat_cmds;
 extern uint64_t gex_wgpu_indexed_indirect_cmds;
 static uint64_t gex_wgpu_flips_rows;
+/* The rest of the census, by the counters it reads. */
+static void gex_wgpu_draw_census(unsigned frames);
+/* Draws whose indices gex_wgpu_draw_provoking_last reordered, those of them it
+ * had the indices of, and what draws from client indices uploaded. */
+static uint64_t gex_wgpu_provoking_draws, gex_wgpu_provoking_hits;
+static uint64_t gex_wgpu_index_uploads, gex_wgpu_index_upload_bytes;
 /* Why gex_wgpu_flip_blit left a flipping blit to the other paths. */
 enum { GEX_FLIP_SAME, GEX_FLIP_SHAPE, GEX_FLIP_STATE, GEX_FLIP_FORMAT,
        GEX_FLIP_TARGET, GEX_FLIP_TEXTURE, GEX_FLIP_REASONS };
@@ -283,12 +291,12 @@ gex_wgpu_call_census(unsigned frames)
    total += made.render_passes - was_made.render_passes;
    char line[2048];
    int at = snprintf(line, sizeof(line),
-                     "gex-wgpu: WebGPU calls %.1f a frame over %u frames: "
+                     "frame: %.1f WebGPU calls: "
                      "writeBuffer %.1f (%.1f KiB), views %.1f, bind groups %.1f, "
                      "render passes %.1f, encoders %.1f, submits %.1f, "
                      "writeTexture %.1f, buffers %.1f, textures %.1f, "
                      "pipelines %.1f",
-                     (double)total / frames, frames,
+                     (double)total / frames,
                      GEX_MADE(write_buffers) / frames,
                      GEX_MADE(write_buffer_bytes) / 1024 / frames,
                      GEX_MADE(views) / frames, GEX_MADE(bind_groups) / frames,
@@ -303,6 +311,7 @@ gex_wgpu_call_census(unsigned frames)
    for (unsigned i = 0; i < n && at > 0 && at < (int)sizeof(line); ++i)
       at += snprintf(line + at, sizeof(line) - at, ", %s %.1f",
                      names[order[i]], (double)now[order[i]] / frames);
+   log_dbg("%s\n", line);
    static uint64_t was_declined[GEX_FLIP_REASONS];
    uint64_t declined[GEX_FLIP_REASONS];
    for (unsigned r = 0; r < GEX_FLIP_REASONS; ++r) {
@@ -310,26 +319,31 @@ gex_wgpu_call_census(unsigned frames)
       was_declined[r] += declined[r];
    }
    static uint64_t was_repeats, was_indirect;
-   fprintf(stderr, "%s; %.1f multi-draw commands a frame "
-           "drawn as repeats, of %.1f indexed indirect commands read "
-           "(GEX_WGPU_REPEAT); flipped blits %.2f drawn and %.2f "
-           "copied by rows a "
-           "frame, drawing declined for same/shape/state/format/target/texture "
-           "%.2f/%.2f/%.2f/%.2f/%.2f/%.2f (GEX_WGPU_NO_FLIP_DRAW)\n", line,
-           (double)(gex_wgpu_repeat_cmds - was_repeats) / frames,
-           (double)(gex_wgpu_indexed_indirect_cmds - was_indirect) / frames,
-           (double)(gex_wgpu_flip_draws - was_flips[0]) / frames,
-           (double)(gex_wgpu_flips_rows - was_flips[1]) / frames,
-           (double)declined[GEX_FLIP_SAME] / frames,
-           (double)declined[GEX_FLIP_SHAPE] / frames,
-           (double)declined[GEX_FLIP_STATE] / frames,
-           (double)declined[GEX_FLIP_FORMAT] / frames,
-           (double)declined[GEX_FLIP_TARGET] / frames,
-           (double)declined[GEX_FLIP_TEXTURE] / frames);
-   was_flips[0] = gex_wgpu_flip_draws;
-   was_flips[1] = gex_wgpu_flips_rows;
-   was_repeats = gex_wgpu_repeat_cmds;
-   was_indirect = gex_wgpu_indexed_indirect_cmds;
+   const uint64_t repeats = gex_wgpu_repeat_cmds - was_repeats;
+   const uint64_t indirect = gex_wgpu_indexed_indirect_cmds - was_indirect;
+   was_repeats += repeats;
+   was_indirect += indirect;
+   if (repeats || indirect)
+      log_dbg("frame: %.1f multi-draw commands drawn as repeats "
+              "(GEX_WGPU_REPEAT), %.1f indexed indirect commands read\n",
+              (double)repeats / frames, (double)indirect / frames);
+   const uint64_t drawn = gex_wgpu_flip_draws - was_flips[0];
+   const uint64_t by_rows = gex_wgpu_flips_rows - was_flips[1];
+   was_flips[0] += drawn;
+   was_flips[1] += by_rows;
+   /* One a frame is the present's. */
+   if (by_rows)
+      log_dbg("frame: flipped blits %.2f drawn, %.2f copied by rows, for the "
+              "same/shape/state/format/target/texture "
+              "%.2f/%.2f/%.2f/%.2f/%.2f/%.2f (GEX_WGPU_NO_FLIP_DRAW)\n",
+              (double)drawn / frames, (double)by_rows / frames,
+              (double)declined[GEX_FLIP_SAME] / frames,
+              (double)declined[GEX_FLIP_SHAPE] / frames,
+              (double)declined[GEX_FLIP_STATE] / frames,
+              (double)declined[GEX_FLIP_FORMAT] / frames,
+              (double)declined[GEX_FLIP_TARGET] / frames,
+              (double)declined[GEX_FLIP_TEXTURE] / frames);
+   gex_wgpu_draw_census(frames);
 }
 
 /* Queue writes coalesced (GEX_WGPU_COALESCE=1, one-thread screens only): a
@@ -1795,7 +1809,7 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
       if (!glsl_type_is_image(image_type))
          continue;
       if (out->count >= GEX_WGPU_MAX_SHADER_IMAGES) {
-         fprintf(stderr, "gex-wgpu: %s shader rejected: more than %u "
+         log_err("%s shader rejected: more than %u "
                  "images\n", stage, (unsigned)GEX_WGPU_MAX_SHADER_IMAGES);
          return false;
       }
@@ -1813,7 +1827,7 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
          const unsigned at = out->packed_count;
          const unsigned slot = var->data.driver_location;
          if (slot >= GEX_WGPU_MAX_SHADER_IMAGES) {
-            fprintf(stderr, "gex-wgpu: %s packed image slot=%u above "
+            log_wrn("%s packed image slot=%u above "
                     "max=%u\n", stage, slot, (unsigned)GEX_WGPU_MAX_SHADER_IMAGES);
             return false;
          }
@@ -1836,7 +1850,7 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
           * was invisible under GEX_WGPU_IMAGE_LOG and a stage that refuses
           * packed images could not say which one it meant. */
          if (getenv("GEX_WGPU_IMAGE_LOG"))
-            fprintf(stderr, "gex-image: %s '%s' slot=%u binding=%u "
+            log_dbg("gex-image: %s '%s' slot=%u binding=%u "
                     "access=0x%x fmt=%s dim=%u -> packed(read=%d write=%d)\n",
                     stage, var->name ? var->name : "(anon)", slot,
                     out->packed_bindings[at], (unsigned)var->data.access,
@@ -1847,7 +1861,7 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
       }
       if (!no_write && !no_read &&
           !gex_wgpu_storage_format_is_read_write(image_format)) {
-         fprintf(stderr, "gex-wgpu: %s image '%s' is read *and* written, "
+         log_wrn("%s image '%s' is read *and* written, "
                  "which WebGPU allows only for r32ui/r32i/r32f (this is %s)\n", stage,
                  var->name ? var->name : "(anon)",
                  util_format_short_name(image_format));
@@ -1863,7 +1877,7 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
       if (!no_write && !unformatted &&
           gex_wgpu_storage_texture_format(image_format) ==
           WGPUTextureFormat_Undefined) {
-         fprintf(stderr, "gex-wgpu: %s image '%s' has format %s, which "
+         log_wrn("%s image '%s' has format %s, which "
                  "WebGPU cannot take as a storage texture (and it is written, "
                  "so it cannot be a sampled one either)\n", stage,
                  var->name ? var->name : "(anon)",
@@ -1882,7 +1896,7 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
          gex_wgpu_image_view_dimension(dim,
                                        glsl_sampler_type_is_array(image_type));
       if (getenv("GEX_WGPU_IMAGE_LOG"))
-         fprintf(stderr, "gex-image: %s '%s' slot=%u binding=%u "
+         log_dbg("gex-image: %s '%s' slot=%u binding=%u "
                  "access=0x%x fmt=%s -> %s\n", stage,
                  var->name ? var->name : "(anon)",
                  (unsigned)out->slots[at],
@@ -1892,11 +1906,11 @@ gex_wgpu_collect_stage_images(nir_shader *nir,
                     ? "ReadOnly"
                  : out->access[at] ==
                       WGPUStorageTextureAccess_WriteOnly ? "WriteOnly"
-                                                         : "ReadWrite");
+                                                 : "ReadWrite");
       if (unformatted)
          out->unformatted |= (uint16_t)1u << at;
       if (out->dimensions[at] == WGPUTextureViewDimension_Undefined) {
-         fprintf(stderr, "gex-wgpu: %s image '%s' is a shape WGSL has no "
+         log_wrn("%s image '%s' is a shape WGSL has no "
                  "storage texture for (dim %u%s); only 1d, 2d, 2d array and "
                  "3d exist\n", stage, var->name ? var->name : "(anon)", (unsigned)dim,
                  glsl_sampler_type_is_array(image_type) ? " array" : "");
@@ -4656,7 +4670,7 @@ gex_wgpu_lower_dynamic_ubo_index(nir_shader *nir, unsigned max_ubos)
     * the tail of every array longer than the device's limit. */
    unsigned limit = MIN2(max_ubos, (unsigned)GEX_WGPU_MAX_CONSTANT_BUFFERS);
    if (getenv("GEX_WGPU_SPLIT_LOG"))
-      fprintf(stderr, "gex-split: dynamic ubo index over at most %u slot(s), "
+      log_dbg("gex-split: dynamic ubo index over at most %u slot(s), "
               "shader declares %u\n", limit, nir->info.num_ubos);
    return nir_shader_instructions_pass(
       nir, gex_wgpu_lower_dynamic_ubo_index_instr,
@@ -4809,11 +4823,11 @@ gex_wgpu_lower_ubo_load(nir_builder *b, nir_instr *instr, void *data)
                   block && block->interface_type
                      ? (int)glsl_get_length(block->interface_type) : -1);
       if (getenv("GEX_WGPU_UBO_TRACE")) {
-         fprintf(stderr, "gex-ubo: stage=%u trust=%d wanted slot=%u; "
+         log_dbg("gex-ubo: stage=%u trust=%d wanted slot=%u; "
                  "variables:\n", (unsigned)b->shader->info.stage,
                  (int)state->trust_driver_location, slot);
          nir_foreach_variable_with_modes(var, b->shader, nir_var_mem_ubo)
-            fprintf(stderr, "gex-ubo:   '%s' loc=%u binding=%u iface=%s "
+            log_dbg("gex-ubo:   '%s' loc=%u binding=%u iface=%s "
                     "fields=%d type='%s' array=%d len=%u ifacetype='%s'\n",
                     var->name ? var->name : "(anon)",
                     var->data.driver_location, var->data.binding,
@@ -6276,10 +6290,10 @@ gex_wgpu_ssbo_block(nir_shader *nir, unsigned slot)
          return var;
    }
    if (getenv("GEX_WGPU_SSBO_LOG")) {
-      fprintf(stderr, "gex-ssbovar: no block for slot=%u (num_ssbos=%u); "
+      log_dbg("gex-ssbovar: no block for slot=%u (num_ssbos=%u); "
               "variables:\n", slot, nir->info.num_ssbos);
       nir_foreach_variable_with_modes(var, nir, nir_var_mem_ssbo)
-         fprintf(stderr, "gex-ssbovar:   '%s' loc=%u binding=%u iface=%s "
+         log_dbg("gex-ssbovar:   '%s' loc=%u binding=%u iface=%s "
                  "type='%s'\n", var->name ? var->name : "(anon)",
                  var->data.driver_location, var->data.binding,
                  var->interface_type ? "yes" : "no",
@@ -6495,10 +6509,10 @@ gex_wgpu_lower_ssbo_access(nir_builder *b, nir_instr *instr, void *data)
          MIN2(b->shader->info.num_ssbos,
               (unsigned)GEX_WGPU_MAX_SHADER_BUFFERS);
       if (getenv("GEX_WGPU_SSBO_LOG")) {
-         fprintf(stderr, "gex-wgpu: dynamic ssbo block index over %u "
+         log_dbg("dynamic ssbo block index over %u "
                  "block(s); instr: ", count);
          nir_print_instr(instr, stderr);
-         fprintf(stderr, "\n");
+         log_dbg("\n");
       }
       if (!count) {
          state->failed = true;
@@ -7608,7 +7622,7 @@ gex_wgpu_rename_verify_on(void)
 static void
 gex_wgpu_verify_say(void)
 {
-   fprintf(stderr, "gex-wgpu: rename verify: %llu ranges (%llu KiB), %llu differ, "
+   log_dbg("rename verify: %llu ranges (%llu KiB), %llu differ, "
            "%llu unchecked\n", (unsigned long long)gex_wgpu_verify_checked,
            (unsigned long long)(gex_wgpu_verify_bytes >> 10),
            (unsigned long long)gex_wgpu_verify_differ,
@@ -7760,7 +7774,7 @@ gex_wgpu_verify_check(struct gex_wgpu_context *ctx)
          while (got[at] == want[at])
             ++at;
          if (gex_wgpu_verify_differ++ < 16)
-            fprintf(stderr, "gex-wgpu: rename verify: %u bytes at %u differ "
+            log_dbg("rename verify: %u bytes at %u differ "
                     "from byte %u (0x%02x, written 0x%02x)\n", r->width,
                     r->from + r->skip, at, got[at], want[at]);
       }
@@ -7801,7 +7815,7 @@ gex_wgpu_shadow_for_read(struct pipe_context *pipe,
       return NULL;
    if (needs_contents) {
       if (gex_wgpu_readbacks++ < 16)
-         fprintf(stderr, "gex-wgpu: readback #%llu: a %u-byte buffer, bind 0x%x, "
+         log_dbg("readback #%llu: a %u-byte buffer, bind 0x%x, "
                  "%llu bytes written by the CPU, gpu_written %d\n",
                  (unsigned long long)gex_wgpu_readbacks, gex->base.width0,
                  gex->base.bind, (unsigned long long)gex->bytes_written,
@@ -7968,8 +7982,7 @@ gex_wgpu_report_draw_targets(void)
                util_format_short_name(b->format), b->draws);
    }
 
-   fprintf(stderr,
-           "gex-wgpu: draws by colour target -- %s(presented buffer: %u)\n",
+   log_dbg("draws by colour target -- %s(presented buffer: %u)\n",
            line[0] ? line : "none", gex_wgpu_draws_to_presented);
    char vsline[256] = "";
    for (unsigned i = 0; i < GEX_WGPU_VS_BUCKETS; ++i) {
@@ -7979,8 +7992,7 @@ gex_wgpu_report_draw_targets(void)
                "%p:%u ", gex_wgpu_vs_buckets[i].vs,
                gex_wgpu_vs_buckets[i].draws);
    }
-   fprintf(stderr,
-           "gex-wgpu: host memory -- %llu KiB of buffer shadows in %u buffers, "
+   log_dbg("host memory -- %llu KiB of buffer shadows in %u buffers, "
            "%llu KiB never read, %llu KiB ever mapped, "
            "%llu KiB mapped now in %u maps\n",
            (unsigned long long)(gex_wgpu_shadow_live / 1024),
@@ -7989,15 +8001,13 @@ gex_wgpu_report_draw_targets(void)
            (unsigned long long)(gex_wgpu_shadow_mapped / 1024),
            (unsigned long long)(gex_wgpu_shadow_mapped_now / 1024),
            gex_wgpu_maps_open);
-   fprintf(stderr,
-           "gex-wgpu: maps staged %u shadowed %u; shadow causes "
+   log_dbg("maps staged %u shadowed %u; shadow causes "
            "subdata %u read %u bind %u unaligned %u existing %u adopted %u\n",
            gex_wgpu_maps_staged, gex_wgpu_maps_shadowed,
            gex_wgpu_shadow_cause_subdata, gex_wgpu_shadow_cause_read,
            gex_wgpu_shadow_cause_bind, gex_wgpu_shadow_cause_unaligned,
            gex_wgpu_shadow_cause_existing, gex_wgpu_shadow_cause_adopted);
-   fprintf(stderr,
-           "gex-wgpu: live transfers %d, buffer maps %u unmaps %u\n",
+   log_dbg("live transfers %d, buffer maps %u unmaps %u\n",
            gex_wgpu_transfers_live, gex_wgpu_buffer_maps,
            gex_wgpu_buffer_unmaps);
    {
@@ -8008,7 +8018,7 @@ gex_wgpu_report_draw_targets(void)
          snprintf(line + strlen(line), sizeof(line) - strlen(line),
                   "0x%x:%d ", u, gex_wgpu_map_usage_live[u]);
       }
-      fprintf(stderr, "gex-wgpu: open maps by usage -- %s\n",
+      log_dbg("open maps by usage -- %s\n",
               line[0] ? line : "none");
    }
    {
@@ -8021,7 +8031,7 @@ gex_wgpu_report_draw_targets(void)
          snprintf(line + strlen(line), sizeof(line) - strlen(line),
                   "0x%x:%u ", u, gex_wgpu_unmap_conflict_usage[u]);
       }
-      fprintf(stderr, "gex-wgpu: unmap-forced submits by usage -- %s\n",
+      log_dbg("unmap-forced submits by usage -- %s\n",
               line[0] ? line : "none");
       line[0] = '\0';
       for (unsigned bnd = 0; bnd < GEX_WGPU_MAP_USAGE_BUCKETS; ++bnd) {
@@ -8030,7 +8040,7 @@ gex_wgpu_report_draw_targets(void)
          snprintf(line + strlen(line), sizeof(line) - strlen(line),
                   "0x%x:%d ", bnd, gex_wgpu_map_bind_live[bnd]);
       }
-      fprintf(stderr, "gex-wgpu: open maps by bind -- %s\n",
+      log_dbg("open maps by bind -- %s\n",
               line[0] ? line : "none");
       line[0] = '\0';
       for (unsigned u = 0; u < GEX_WGPU_MAP_USAGE_BUCKETS; ++u) {
@@ -8039,12 +8049,11 @@ gex_wgpu_report_draw_targets(void)
          snprintf(line + strlen(line), sizeof(line) - strlen(line),
                   "0x%x:%u ", u, gex_wgpu_map_usage_total[u]);
       }
-      fprintf(stderr,
-              "gex-wgpu: all maps by usage -- %s(aligned %u, unaligned %u)\n",
+      log_dbg("all maps by usage -- %s(aligned %u, unaligned %u)\n",
               line[0] ? line : "none", gex_wgpu_map_aligned,
               gex_wgpu_map_unaligned);
    }
-   fprintf(stderr, "gex-wgpu: draws by vertex shader -- %s\n",
+   log_dbg("draws by vertex shader -- %s\n",
            vsline[0] ? vsline : "none");
 }
 /* Why draws are being dropped, not just how many: with two thirds declined the
@@ -8063,7 +8072,7 @@ gex_wgpu_mark_failed(struct gex_wgpu_context *ctx, const char *fn, int line)
    static unsigned seen_count;
    static bool capped;
    if (!ctx->failed) {
-      fprintf(stderr, "gex-wgpu: first refusal at %s:%d\n", fn, line);
+      log_dbg("first refusal at %s:%d\n", fn, line);
       seen[0].fn = fn;
       seen[0].line = line;
       seen_count = 1;
@@ -8081,10 +8090,10 @@ gex_wgpu_mark_failed(struct gex_wgpu_context *ctx, const char *fn, int line)
          seen[seen_count].fn = fn;
          seen[seen_count].line = line;
          ++seen_count;
-         fprintf(stderr, "gex-wgpu: also refused at %s:%d\n", fn, line);
+         log_dbg("also refused at %s:%d\n", fn, line);
       } else if (!capped) {
          capped = true;
-         fprintf(stderr, "gex-wgpu: further refusal sites not listed\n");
+         log_dbg("further refusal sites not listed\n");
       }
    }
    ctx->failed = true;
@@ -8115,7 +8124,7 @@ gex_wgpu_declined(const char *fn, int line)
    if (seen_count < ARRAY_SIZE(seen)) {
       seen[seen_count].fn = fn;
       seen[seen_count].line = line;
-      fprintf(stderr, "gex-wgpu: declined at %s:%d\n", fn, line);
+      log_wrn("declined at %s:%d\n", fn, line);
       ++seen_count;
    }
 }
@@ -8167,7 +8176,7 @@ gex_wgpu_set_compile_error(struct pipe_shader_state *state, const char *message)
    const char *text = message ? message : "shader compilation failed";
    if (strncmp(last, text, sizeof(last)) != 0) {
       snprintf(last, sizeof(last), "%s", text);
-      fprintf(stderr, "gex-wgpu: shader rejected: %s\n", text);
+      log_err("shader rejected: %s\n", text);
    }
 }
 
@@ -9169,7 +9178,7 @@ gex_wgpu_lower_nearest_border_instr(nir_builder *b, nir_instr *instr,
          if (seen[i] == key) { said = true; break; }
       if (!said && seen_count < 16) {
          seen[seen_count++] = key;
-         fprintf(stderr, "gex-wgpu: border lowering slot=%u s=%d t=%d r=%d "
+         log_dbg("border lowering slot=%u s=%d t=%d r=%d "
                  "dim=%d array=%d coords=%u spatial=%u "
                  "linear=%d colour=%g,%g,%g,%g\n", sampler_slot,
                  (int)lower->s, (int)lower->t, (int)lower->r,
@@ -9378,7 +9387,7 @@ gex_wgpu_zero_unproduced_input(nir_builder *b, nir_intrinsic_instr *intr,
    if (getenv("GEX_WGPU_POINT_LOG")) {
       static unsigned told;
       if (told < 8) { ++told;
-         fprintf(stderr, "gex-wgpu: unproduced input loc=%d comps=%u "
+         log_dbg("unproduced input loc=%d comps=%u "
                  "sprite=%d\n", var->data.location, intr->def.num_components,
                  (state->sprite & BITFIELD64_BIT(var->data.location)) != 0); }
    }
@@ -10946,7 +10955,7 @@ gex_wgpu_flatten_ms_array(nir_shader *nir, uint32_t slots,
 {
    struct gex_wgpu_tiled_ms state = {.slots = slots, .geom = geom};
    if (getenv("GEX_WGPU_MSA_LOG"))
-      fprintf(stderr, "gex-msa: flatten slots=0x%x geom0=%ux%ux%u\n",
+      log_dbg("gex-msa: flatten slots=0x%x geom0=%ux%ux%u\n",
               slots, geom[0][0], geom[0][1], geom[0][2]);
    nir_shader_instructions_pass(nir, gex_wgpu_flatten_ms_array_instr,
                                 nir_metadata_control_flow, &state);
@@ -11178,7 +11187,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: texture lowering refused (%s)\n",
+         log_wrn("texture lowering refused (%s)\n",
                  table.why ? table.why : "unknown");
       }
    }
@@ -11558,7 +11567,7 @@ gex_wgpu_lower_line_smooth(nir_shader *nir, unsigned location)
     * exactly these two facts. */
    if (getenv("GEX_WGPU_LINE_LOG")) {
       nir_foreach_variable_with_modes(var, nir, nir_var_shader_out)
-         fprintf(stderr, "gex-smooth: output '%s' location=%d (COLOR=%d "
+         log_dbg("gex-smooth: output '%s' location=%d (COLOR=%d "
                  "DATA0=%d)\n", var->name ? var->name : "(anon)",
                  var->data.location, (int)FRAG_RESULT_COLOR,
                  (int)FRAG_RESULT_DATA0);
@@ -12026,7 +12035,7 @@ gex_wgpu_interp_is_current_sample(nir_intrinsic_instr *intr)
          return true;
       if (getenv("GEX_WGPU_INTERP_LOG")) {
          nir_instr *parent = nir_def_instr(intr->src[1].ssa);
-         fprintf(stderr, "gex-wgpu: interp offset is not the current sample: "
+         log_dbg("interp offset is not the current sample: "
                  "%s\n", parent->type == nir_instr_type_alu
                     ? nir_op_infos[nir_instr_as_alu(parent)->op].name
                     : "not an ALU result");
@@ -12208,8 +12217,7 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
       const double total = t_module - t_start;
       if (said < 16 || total >= 100.0) {
          ++said;
-         fprintf(stderr,
-                 "gex-wgpu: shader compiled in %.0f ms (nir->spirv %.0f, "
+         log_dbg("shader compiled in %.0f ms (nir->spirv %.0f, "
                  "spirv->wgsl %.0f, module %.0f) spirv_words=%u "
                  "wgsl_bytes=%zu\n",
                  total, t_spirv - t_start, t_wgsl - t_spirv,
@@ -12223,7 +12231,7 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
       if (dumped < (getenv("GEX_WGPU_DUMP_VS") ? 16u : 1u)) {
          ++dumped;
          const size_t len = strlen(wgsl);
-         fprintf(stderr, "gex-wgpu: scene vs WGSL (%zu bytes) stage=%u follows\n", len, dumped_stage);
+         log_dbg("scene vs WGSL (%zu bytes) stage=%u follows\n", len, dumped_stage);
          for (size_t at = 0; at < len; at += 160) {
             char chunk[161];
             const size_t n = MIN2((size_t)160, len - at);
@@ -12231,7 +12239,7 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
             chunk[n] = '\0';
             for (size_t i = 0; i < n; ++i)
                if (chunk[i] == '\n') chunk[i] = ' ';
-            fprintf(stderr, "gex-wgsl| %s\n", chunk);
+            log_dbg("gex-wgsl| %s\n", chunk);
          }
       }
    }
@@ -12442,7 +12450,7 @@ gex_wgpu_capture_decline(struct gex_wgpu_capture *state, const char *why,
 {
    state->failed = true;
    if (getenv("GEX_WGPU_XFB_DEBUG"))
-      fprintf(stderr, "gex-xfb: capture declined: %s (%u)\n", why, detail);
+      log_dbg("gex-xfb: capture declined: %s (%u)\n", why, detail);
 }
 
 static nir_variable *
@@ -12713,15 +12721,14 @@ gex_wgpu_check_capture_formats(void)
       struct gex_wgpu_capture_pack pack;
       if (gex_wgpu_capture_pack_for((enum pipe_format)f, &pack))
          continue;
-      fprintf(stderr,
-              "gex-wgpu: vertex format %s is advertised but the transform "
+      log_wrn("vertex format %s is advertised but the transform "
               "feedback capture has no unpacker for it -- captures of a "
               "shader reading it will record nothing\n",
               util_format_short_name((enum pipe_format)f));
       ++missing;
    }
    if (missing)
-      fprintf(stderr, "gex-wgpu: %u vertex formats have no capture unpacker\n",
+      log_wrn("%u vertex formats have no capture unpacker\n",
               missing);
 }
 
@@ -12827,7 +12834,7 @@ gex_wgpu_capture_fetch(nir_builder *b, struct gex_wgpu_capture *state,
        * and the two sets have drifted apart again. Name it: this refusal is
        * otherwise a transform feedback that records nothing. */
       if (getenv("GEX_WGPU_XFB_DEBUG"))
-         fprintf(stderr, "gex-xfb: capture cannot fetch element %u format %s "
+         log_dbg("gex-xfb: capture cannot fetch element %u format %s "
                  "(%u)\n", element,
                  util_format_short_name(layout->format[element]),
                  layout->format[element]);
@@ -13221,7 +13228,7 @@ gex_wgpu_lower_dynamic_sampler_index(nir_shader *nir)
                continue;
             if (count >= ARRAY_SIZE(found)) {
                if (getenv("GEX_WGPU_SPLIT_LOG"))
-                  fprintf(stderr, "gex-split: too many dynamic samplers\n");
+                  log_dbg("gex-split: too many dynamic samplers\n");
                return false;
             }
             found[count++] = tex;
@@ -13268,7 +13275,7 @@ gex_wgpu_lower_dynamic_sampler_index(nir_shader *nir)
             if (at >= 0 && sampler_at >= 0 &&
                 tex->texture_index != tex->sampler_index) {
                if (getenv("GEX_WGPU_SPLIT_LOG"))
-                  fprintf(stderr, "gex-split: texture unit %u and sampler "
+                  log_dbg("gex-split: texture unit %u and sampler "
                           "unit %u are not one combined sampler\n",
                           tex->texture_index, tex->sampler_index);
                return false;
@@ -13297,7 +13304,7 @@ gex_wgpu_lower_dynamic_sampler_index(nir_shader *nir)
             parent = array_parent;
             if (!parent) {
                if (getenv("GEX_WGPU_SPLIT_LOG"))
-                  fprintf(stderr, "gex-split: a dynamic deref with no array "
+                  log_dbg("gex-split: a dynamic deref with no array "
                           "variable behind it\n");
                return false;
             }
@@ -13311,12 +13318,12 @@ gex_wgpu_lower_dynamic_sampler_index(nir_shader *nir)
                return false;
          }
          if (getenv("GEX_WGPU_SPLIT_LOG"))
-            fprintf(stderr, "gex-split: unrolling a dynamic sampler index "
+            log_dbg("gex-split: unrolling a dynamic sampler index "
                     "over %u unit(s) (%s form)\n", units,
                     parent ? "deref" : "offset");
          if (units < 2 || units > GEX_WGPU_MAX_SAMPLERS) {
             if (getenv("GEX_WGPU_SPLIT_LOG"))
-               fprintf(stderr, "gex-split: %u units is outside what can be "
+               log_dbg("gex-split: %u units is outside what can be "
                        "unrolled\n", units);
             return false;
          }
@@ -13482,7 +13489,7 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
                 * value the compiler could not fold -- `tex[i]` in a loop that
                 * did not unroll. */
                if (getenv("GEX_WGPU_SPLIT_LOG"))
-                  fprintf(stderr, "gex-split: a texture instruction indexes "
+                  log_dbg("gex-split: a texture instruction indexes "
                           "its sampler dynamically\n");
                return false;
             }
@@ -13509,7 +13516,7 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
              glsl_get_length(var->type) < 1 ||
              glsl_get_array_element(var->type) != type) {
             if (getenv("GEX_WGPU_SPLIT_LOG"))
-               fprintf(stderr, "gex-split: '%s' is a sampler shape that is "
+               log_dbg("gex-split: '%s' is a sampler shape that is "
                        "not a plain one-dimensional array\n",
                        var->name ? var->name : "(anon)");
             return false;
@@ -13521,7 +13528,7 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
           slot + units > GEX_WGPU_MAX_SAMPLERS ||
           retire_count >= GEX_WGPU_MAX_SAMPLERS) {
          if (getenv("GEX_WGPU_SPLIT_LOG"))
-            fprintf(stderr, "gex-split: '%s' wants units %u..%u, past the "
+            log_dbg("gex-split: '%s' wants units %u..%u, past the "
                     "driver's %u (seen %u so far)\n",
                     var->name ? var->name : "(anon)", slot,
                     slot + units - 1, (unsigned)GEX_WGPU_MAX_SAMPLERS, count);
@@ -13608,7 +13615,7 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
                if (deref->deref_type == nir_deref_type_array) {
                   if (!nir_src_is_const(deref->arr.index)) {
                      if (getenv("GEX_WGPU_SPLIT_LOG"))
-                        fprintf(stderr, "gex-split: a surviving deref still "
+                        log_dbg("gex-split: a surviving deref still "
                                 "indexes dynamically\n");
                      return false;   /* dynamic: give up whole, as above */
                   }
@@ -13617,7 +13624,7 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
                }
                if (deref->deref_type != nir_deref_type_var) {
                   if (getenv("GEX_WGPU_SPLIT_LOG"))
-                     fprintf(stderr, "gex-split: a deref that is not a "
+                     log_dbg("gex-split: a deref that is not a "
                              "variable (type %u)\n", (unsigned)deref->deref_type);
                   return false;
                }
@@ -13685,8 +13692,7 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
     * to be grepped out from between them. A per-compile line is a debugging
     * instrument, not a report. */
    if (getenv("GEX_WGPU_SPLIT_LOG"))
-      fprintf(stderr,
-              "gex-wgpu: split %u combined sampler(s), %u rebuilt, tex=%u\n",
+      log_dbg("split %u combined sampler(s), %u rebuilt, tex=%u\n",
               count, rewrites, tex_seen);
    return true;
 }
@@ -13749,7 +13755,7 @@ gex_wgpu_block_declared_size(const nir_variable *var)
       size = (uint32_t)glsl_get_explicit_size(type, false);
    }
    if (getenv("GEX_WGPU_UBO_SIZE_LOG"))
-      fprintf(stderr, "gex-wgpu: block %s type=%s fields=%u size=%u\n",
+      log_dbg("block %s type=%s fields=%u size=%u\n",
               var->name ? var->name : "(anon)", glsl_get_type_name(type),
               glsl_get_length(type), size);
    return size;
@@ -14663,7 +14669,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          gex_wgpu_set_compile_error(
             mutable_state,
             "gex_wgpu could not lower a packed image for the vertex stage");
-         fprintf(stderr, "gex-wgpu: vertex packed image lowering: %s\n",
+         log_wrn("vertex packed image lowering: %s\n",
                  why[0] ? why : "failed");
          ralloc_free(shader->capture_nir);
          ralloc_free(nir);
@@ -14834,7 +14840,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
                 var->data.location != VARYING_SLOT_CULL_DIST0 &&
                 var->data.location != VARYING_SLOT_CULL_DIST1)
                continue;
-            fprintf(stderr, "gex-clip: fs input %s loc=%d frac=%u len=%u "
+            log_dbg("gex-clip: fs input %s loc=%d frac=%u len=%u "
                     "clip_size=%u cull_size=%u\n",
                     var->name ? var->name : "?", var->data.location,
                     var->data.location_frac,
@@ -14984,7 +14990,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
       const bool no_write = (var->data.access & ACCESS_NON_WRITEABLE) != 0;
       const bool no_read = (var->data.access & ACCESS_NON_READABLE) != 0;
       if (getenv("GEX_WGPU_IMAGE_TRACE"))
-         fprintf(stderr, "gex-imgslot: '%s' fmt=%s driver_location=%d "
+         log_dbg("gex-imgslot: '%s' fmt=%s driver_location=%d "
                  "binding=%u explicit=%d access=%s%s\n",
                  var->name ? var->name : "(anon)",
                  util_format_short_name(format),
@@ -15447,8 +15453,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          shader->sampler_types[i] = WGPUSamplerBindingType_NonFiltering;
    }
    if (!descriptors_valid) {
-      fprintf(stderr,
-              "gex-wgpu: texture metadata invalid (texop=%d) textures=%u samplers=%u "
+      log_wrn("texture metadata invalid (texop=%d) textures=%u samplers=%u "
               "texture-used=0x%04x sampler-used=0x%04x shadow=0x%04x "
               "float=0x%04x uint=0x%04x sint=0x%04x\n",
               descriptors_valid_op,
@@ -15520,8 +15525,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: a fragment shader asks for early_fragment_tests "
+         log_wrn("a fragment shader asks for early_fragment_tests "
                  "and writes images or storage buffers; WGSL cannot express "
                  "the request, so side effects of depth-killed fragments "
                  "still happen\n");
@@ -15721,7 +15725,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
     * builtin. That refusal arrives as a link error and the program does not
     * run at all. */
    if (getenv("GEX_WGPU_IMAGE_TRACE"))
-      fprintf(stderr, "gex-shstate: stage=%u images=%u packed=%u buftex=%u "
+      log_dbg("gex-shstate: stage=%u images=%u packed=%u buftex=%u "
               "ssbo=%u ubo=%u tex=%u int_sampled=0x%x\n",
               (unsigned)expected_stage, shader->image_count,
               shader->packed_image_count, shader->buftex_count,
@@ -15760,7 +15764,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
        * fail for different reasons -- notably integer sampling, which the
        * fragment stage defers to a draw-time variant and the vertex stage
        * does not. */
-      fprintf(stderr, "gex-wgpu: %s shader rejected (int_sampled=0x%x): %s\n",
+      log_err("%s shader rejected (int_sampled=0x%x): %s\n",
               _mesa_shader_stage_to_string(expected_stage),
               shader->integer_sampled_slots,
               error ? error : "shader compilation failed");
@@ -16571,7 +16575,7 @@ gex_wgpu_demotable_ms_slots(struct gex_wgpu_context *ctx)
          mask |= 1u << slot;
    }
    if (mask && getenv("GEX_WGPU_TEX_LOG"))
-      fprintf(stderr, "gex-wgpu: demoting multisampled slots 0x%x to ordinary "
+      log_dbg("demoting multisampled slots 0x%x to ordinary "
               "textures (one sample each)\n", mask);
    return mask;
 }
@@ -16608,8 +16612,7 @@ gex_wgpu_say_no_base_module(const struct gex_wgpu_shader *shader,
    static bool said;
    if (!said) {
       said = true;
-      fprintf(stderr,
-              "gex-wgpu: %s stage has no base module and no variant reason "
+      log_dbg("%s stage has no base module and no variant reason "
               "(line %d): int_sampled=0x%x buftex=%u unformatted=0x%x "
               "sample_pos=%d ms_array=0x%x doubles=%d clip_dist=%d interp_offset=%d "
               "primitive_id=%d -- one of these is missing from a variant "
@@ -16729,7 +16732,7 @@ gex_wgpu_fs_share_samplers(struct gex_wgpu_context *ctx, uint32_t omitted,
    static bool said;
    if (!said && *shared) {
       said = true;
-      fprintf(stderr, "gex-wgpu: %u fragment sampler slots share %u sampler "
+      log_dbg("%u fragment sampler slots share %u sampler "
               "bindings (the device has %u)\n", fs->sampler_count, bindings,
               limit);
    }
@@ -16825,7 +16828,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       static bool said;                                                        \
       if (!said) {                                                             \
          said = true;                                                          \
-         fprintf(stderr, "gex-wgpu: fragment shader declined (%s)\n", why);    \
+         log_wrn("fragment shader declined (%s)\n", why);    \
       }                                                                        \
    } while (0)
 
@@ -16996,7 +16999,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: fragment shader declined (no free varying "
+         log_wrn("fragment shader declined (no free varying "
                  "location to carry gl_PrimitiveID)\n");
       }
       return NULL;
@@ -17007,7 +17010,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: fragment shader declined (no free varying "
+         log_wrn("fragment shader declined (no free varying "
                  "location for interpolateAtOffset's 1/w carrier)\n");
       }
       return NULL;
@@ -17029,7 +17032,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: the vertex stage has no clip-distance "
+            log_wrn("the vertex stage has no clip-distance "
                     "carriers (no free varying location, or it writes no "
                     "distances), so a fragment shader reading gl_ClipDistance "
                     "cannot be built\n");
@@ -17381,11 +17384,11 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG") && point_coord_location != ~0u) {
       static unsigned told;
       if (told < 4) { ++told;
-         fprintf(stderr, "gex-wgpu: fs variant sprite=0x%llx coord_loc=%u "
+         log_dbg("fs variant sprite=0x%llx coord_loc=%u "
                  "unproduced=0x%llx\n", (unsigned long long)sprite_locations,
                  point_coord_location, (unsigned long long)unproduced);
          nir_foreach_variable_with_modes(var, variant, nir_var_shader_in)
-            fprintf(stderr, "gex-wgpu:   fs in loc=%d drv=%u\n",
+            log_dbg("  fs in loc=%d drv=%u\n",
                     var->data.location, var->data.driver_location);
       }
    }
@@ -17430,7 +17433,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: GL_LINE_SMOOTH found no colour output to "
+         log_wrn("GL_LINE_SMOOTH found no colour output to "
                  "modulate; this line is drawn aliased\n");
       }
    }
@@ -17440,7 +17443,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    if (point_coord_location != ~0u && GEX_GETENV_ONCE("GEX_WGPU_POINT_NIR")) {
       static unsigned told;
       if (told < 6) { ++told;
-         fprintf(stderr, "==== gex wide-point FS variant %u\n", told);
+         log_dbg("==== gex wide-point FS variant %u\n", told);
          nir_print_shader(variant, stderr); }
    }
    if (fs->fb_fetch_mask)
@@ -17498,7 +17501,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: draw dropped (no fragment sampler "
+         log_wrn("draw dropped (no fragment sampler "
                  "variant for this texture and sampler combination)\n");
       }
       ralloc_free(variant);
@@ -17749,7 +17752,7 @@ gex_wgpu_create_rasterizer_state(struct pipe_context *pipe,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                          \
-         fprintf(stderr, "gex-wgpu: rasterizer state refused (%s)\n", why);   \
+         log_wrn("rasterizer state refused (%s)\n", why);   \
       }                                                                       \
       return NULL;                                                            \
    } while (0)
@@ -17764,8 +17767,7 @@ gex_wgpu_create_rasterizer_state(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: rasterizer state refused at byte %zu (0x%02x vs "
+         log_wrn("rasterizer state refused at byte %zu (0x%02x vs "
                  "0x%02x): fill=%u/%u offset=%u/%u/%u smooth=%u/%u "
                  "stipple=%u/%u twoside=%u clamp=%u/%u persample=%u "
                  "provoking_first=%u clip_planes=0x%x\n",
@@ -17940,8 +17942,7 @@ gex_wgpu_create_dsa_state(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: depth-stencil state refused (%s): depth=%d/%d "
+         log_wrn("depth-stencil state refused (%s): depth=%d/%d "
                  "func=%u stencil=%d/%d funcs=%u/%u masks=%u/%u,%u/%u\n",
                  why, state->depth_enabled, state->depth_writemask,
                  state->depth_func, state->stencil[0].enabled,
@@ -18088,8 +18089,7 @@ gex_wgpu_create_blend_state(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: blend state refused (rt %u: %s) rgb=%u/%u/%u "
+            log_wrn("blend state refused (rt %u: %s) rgb=%u/%u/%u "
                     "alpha=%u/%u/%u\n", i,
                     !valid_func ? "rgb equation"
                        : !valid_alpha_func ? "alpha equation" : "factor",
@@ -18138,8 +18138,7 @@ gex_wgpu_create_blend_state(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: blend state refused (%s) logicop=%u/%u a2c=%u "
+         log_wrn("blend state refused (%s) logicop=%u/%u a2c=%u "
                  "a2one=%u advanced=%u independent=%u max_rt=%u\n",
                  unmodelled, state->logicop_enable, state->logicop_func,
                  state->alpha_to_coverage, state->alpha_to_one,
@@ -18255,7 +18254,7 @@ gex_wgpu_blend_constant(const struct gex_wgpu_context *ctx)
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: a blend state's colour factors use both "
+         log_wrn("a blend state's colour factors use both "
                  "CONSTANT_COLOR and CONSTANT_ALPHA; WebGPU has one blend "
                  "constant, and it is the colour\n");
       }
@@ -18325,8 +18324,8 @@ gex_wgpu_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
    if (start_slot != 0) {
       if (start_slot + num_viewports > GEX_WGPU_MAX_VIEWPORTS) {
          if (!ctx->failed)
-            fprintf(stderr, "gex-wgpu: viewport slots %u..%u past the %u this "
-                            "driver has\n", start_slot,
+            log_wrn("viewport slots %u..%u past the %u this "
+                    "driver has\n", start_slot,
                     start_slot + num_viewports - 1, GEX_WGPU_MAX_VIEWPORTS);
          gex_decline(ctx);
       }
@@ -18356,8 +18355,7 @@ gex_wgpu_set_viewport_states(struct pipe_context *pipe, unsigned start_slot,
        states[0].swizzle_z != PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z ||
        states[0].swizzle_w != PIPE_VIEWPORT_SWIZZLE_POSITIVE_W) {
       if (!ctx->failed)
-         fprintf(stderr,
-                 "gex-wgpu: viewport refused slot=%u count=%u scale=%g,%g,%g "
+         log_wrn("viewport refused slot=%u count=%u scale=%g,%g,%g "
                  "translate=%g,%g,%g\n", start_slot, num_viewports,
                  states ? states[0].scale[0] : 0.0f,
                  states ? states[0].scale[1] : 0.0f,
@@ -19082,7 +19080,7 @@ gex_wgpu_create_vertex_elements_state(struct pipe_context *pipe,
    (void)pipe;
    if (num_elements > GEX_WGPU_MAX_VERTEX_ELEMENTS ||
        (num_elements && !elements)) {
-      fprintf(stderr, "gex-wgpu: vertex elements refused: n=%u elements=%d\n",
+      log_wrn("vertex elements refused: n=%u elements=%d\n",
               num_elements, elements ? 1 : 0);
       return NULL;
    }
@@ -19093,15 +19091,14 @@ gex_wgpu_create_vertex_elements_state(struct pipe_context *pipe,
       struct gex_wgpu_vertex_elements *empty =
          CALLOC_STRUCT(gex_wgpu_vertex_elements);
       if (unlikely(getenv("GEX_WGPU_VS_STATE_LOG") != NULL))
-         fprintf(stderr, "gex-wgpu: create velems n=0 -> %p\n", empty);
+         log_dbg("create velems n=0 -> %p\n", empty);
       return empty;
    }
    unsigned highest_buffer = 0;
    for (unsigned i = 0; i < num_elements; ++i) {
       unsigned size, alignment;
       if (!gex_wgpu_vertex_format(elements[i].src_format, &size, &alignment)) {
-         fprintf(stderr,
-                 "gex-wgpu: vertex element %u format %s (%u) unsupported\n",
+         log_wrn("vertex element %u format %s (%u) unsupported\n",
                  i, util_format_short_name(elements[i].src_format),
                  elements[i].src_format);
          return NULL;
@@ -19136,8 +19133,7 @@ gex_wgpu_create_vertex_elements_state(struct pipe_context *pipe,
          /* The format by name, because "size=16" says what the driver made
           * of it and not what the application asked for -- and for a
           * dual-slot element those are different questions. */
-         fprintf(stderr,
-                 "gex-wgpu: vertex element %u refused: vb=%u fmt=%s dual=%d "
+         log_wrn("vertex element %u refused: vb=%u fmt=%s dual=%d "
                  "divisor=%u stride=%u offset=%u size=%u align=%u\n",
                  i, elements[i].vertex_buffer_index,
                  util_format_short_name(elements[i].src_format),
@@ -19178,8 +19174,7 @@ gex_wgpu_create_vertex_elements_state(struct pipe_context *pipe,
             /* Same buffer, same step rate, different strides: one WebGPU
              * vertex buffer layout carries a single arrayStride, so this
              * genuinely cannot be expressed. */
-            fprintf(stderr,
-                    "gex-wgpu: vertex elements refused: elements %u and %u "
+            log_wrn("vertex elements refused: elements %u and %u "
                     "share buffer %u at step rate %u but have strides %u and "
                     "%u\n", previous, i, buffer,
                     elements[i].instance_divisor,
@@ -19221,7 +19216,7 @@ gex_wgpu_create_vertex_elements_state(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: vertex format %s fetched natively, "
+               log_dbg("vertex format %s fetched natively, "
                        "converted in the shader\n",
                        util_format_short_name(elements[i].src_format));
             }
@@ -19233,11 +19228,11 @@ gex_wgpu_create_vertex_elements_state(struct pipe_context *pipe,
        * reserves a slot per step mode for the attributes it has to translate,
        * so a layout with nothing per-vertex to translate leaves that slot
        * unreferenced. Printing them is what identified alacritty's layout. */
-      fprintf(stderr, "gex-wgpu: create velems n=%u ->", num_elements);
+      log_dbg("create velems n=%u ->", num_elements);
       for (unsigned i = 0; i < num_elements; ++i)
-         fprintf(stderr, " buf%u(div=%u)", elements[i].vertex_buffer_index,
+         log_dbg(" buf%u(div=%u)", elements[i].vertex_buffer_index,
                  elements[i].instance_divisor);
-      fprintf(stderr, " %p\n", (void *)state);
+      log_dbg(" %p\n", (void *)state);
    }
    return state;
 }
@@ -19247,7 +19242,7 @@ gex_wgpu_bind_vertex_elements_state(struct pipe_context *pipe, void *state)
 {
    GEX_ENTRY_TIMER();
    if (unlikely(getenv("GEX_WGPU_VS_STATE_LOG") != NULL))
-      fprintf(stderr, "gex-wgpu: bind velems %p\n", state);
+      log_dbg("bind velems %p\n", state);
    ((struct gex_wgpu_context *)pipe)->vertex_elements = state;
 }
 
@@ -19287,8 +19282,7 @@ gex_wgpu_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
        * application -- and the caps already tell st/mesa the limit is
        * GEX_WGPU_MAX_VERTEX_BUFFERS, so arriving here at all means something
        * bypassed u_vbuf. Say which of the two it was. */
-      fprintf(stderr,
-              "gex-wgpu: vertex buffers refused (%s) count=%u max=%u\n",
+      log_wrn("vertex buffers refused (%s) count=%u max=%u\n",
               !buffers ? "no buffer array" : "more buffers than the maximum",
               count, (unsigned)GEX_WGPU_MAX_BOUND_VERTEX_BUFFERS);
       gex_fail(ctx);
@@ -19315,8 +19309,7 @@ gex_wgpu_set_vertex_buffers(struct pipe_context *pipe, unsigned count,
                                               ? "offset past the end" : NULL;
       if (why) {
          if (!ctx->failed)
-            fprintf(stderr,
-                    "gex-wgpu: vertex buffer %u refused (%s) offset=%u "
+            log_wrn("vertex buffer %u refused (%s) offset=%u "
                     "bind=0x%x\n", i, why, buffers[i].buffer_offset,
                     buffers[i].buffer.resource
                        ? buffers[i].buffer.resource->bind : 0);
@@ -19879,8 +19872,7 @@ gex_wgpu_set_constant_buffer(struct pipe_context *pipe,
       /* Seven conditions shared one latch, and a latched context turns every
        * later draw into a no-op -- the application keeps presenting, at full
        * rate, a frame nothing was drawn into. Name which one. */
-      fprintf(stderr,
-              "gex-wgpu: constant buffer refused (%s) shader=%u index=%u "
+      log_wrn("constant buffer refused (%s) shader=%u index=%u "
               "buffer=%p user=%p size=%u offset=%u target=%d bind=0x%x "
               "width0=%u\n",
               !buffer->buffer ? "no resource"
@@ -19903,62 +19895,6 @@ gex_wgpu_set_constant_buffer(struct pipe_context *pipe,
       return;
    }
    util_copy_constant_buffer(&ctx->constant_buffers[shader][index], buffer);
-   /* The fragment stage's 32-byte block, read back a few times.
-    *
-    * SuperTuxKart's foreground is uniformly light while its distance is
-    * detailed, which is what a fog factor that saturates near the camera looks
-    * like, and the UBO work above named this block: `u_fog_color` and
-    * `u_fog_data`, two vec4s. Whether the numbers arriving here are the ones
-    * the application set is the difference between a fog bug and a lighting
-    * one, and nothing else in the pipeline will say. */
-   /* The vertex stage's constant buffers, first sixteen floats of each.
-    *
-    * With the skybox draws removed the frame is black but for the HUD, so no
-    * scene geometry reaches the screen at all -- and a vertex shader whose
-    * transform arrives as zeros collapses every vertex, which looks exactly
-    * like that. This is where a matrix would be. */
-   if (shader == MESA_SHADER_VERTEX && buffer->buffer_size >= 64) {
-      static unsigned told;
-      if (told < 5) {
-         ++told;
-         const struct gex_wgpu_resource *vgex =
-            gex_resource(ctx->constant_buffers[shader][index].buffer);
-         const uint32_t voff =
-            ctx->constant_buffers[shader][index].buffer_offset;
-         if (vgex && vgex->shadow) {
-            float m[16];
-            memcpy(m, vgex->shadow + voff, sizeof(m));
-            fprintf(stderr,
-                    "gex-wgpu: vertex cb%u %uB written=%llu = "
-                    "%.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / "
-                    "%.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f\n",
-                    index, buffer->buffer_size,
-                    (unsigned long long)vgex->bytes_written,
-                    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
-                    m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
-         }
-      }
-   }
-   if (shader == MESA_SHADER_FRAGMENT && buffer->buffer_size == 32) {
-      static unsigned told;
-      if (told < 6) {
-         ++told;
-         const struct gex_wgpu_resource *gex =
-            gex_resource(ctx->constant_buffers[shader][index].buffer);
-         const uint32_t off =
-            ctx->constant_buffers[shader][index].buffer_offset;
-         if (gex && gex->shadow) {
-            float v[8];
-            memcpy(v, gex->shadow + off, sizeof(v));
-            fprintf(stderr,
-                    "gex-wgpu: fragment cb%u 32B = %.3f %.3f %.3f %.3f | "
-                    "%.3f %.3f %.3f %.3f (offset=%u width0=%u written=%llu)\n",
-                    index, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
-                    off, ctx->constant_buffers[shader][index].buffer->width0,
-                    (unsigned long long)gex->bytes_written);
-         }
-      }
-   }
 }
 
 /* The device as GL_RENDERER names it, with "NV" for "NVIDIA". Minecraft
@@ -21003,8 +20939,7 @@ gex_wgpu_is_format_supported(struct pipe_screen *screen,
       const uint64_t bit = 1ull << ((unsigned)format % 64);
       if (format < PIPE_FORMAT_COUNT && !(said[word] & bit)) {
          said[word] |= bit;
-         fprintf(stderr,
-                 "gex-wgpu: render target refused %s target=%u samples=%u/%u "
+         log_dbg("render target refused %s target=%u samples=%u/%u "
                  "bind=0x%x allowed=0x%x (%s%s%s%s)\n",
                  util_format_short_name(format), target, sample_count,
                  storage_sample_count, bind, allowed,
@@ -21083,7 +21018,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       static unsigned told;
       if (told < 40) {
          ++told;
-         fprintf(stderr, "gex-imgfmt: %s binds=0x%x%s%s%s%s %ux%u\n",
+         log_dbg("gex-imgfmt: %s binds=0x%x%s%s%s%s %ux%u\n",
                  util_format_short_name(templ->format), templ->bind,
                  (templ->bind & PIPE_BIND_SHADER_IMAGE) ? " IMAGE" : "",
                  (templ->bind & PIPE_BIND_SAMPLER_VIEW) ? " SAMPLED" : "",
@@ -21141,8 +21076,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
           templ->nr_storage_samples > 1 || (templ->bind & ~allowed)) {
          /* u_upload does not check for a NULL resource, so a refusal here
           * surfaces as an out-of-bounds access inside it. */
-         fprintf(stderr,
-                 "gex-wgpu: buffer resource refused: width0=%u (the device "
+         log_wrn("buffer resource refused: width0=%u (the device "
                  "takes %u) bind=0x%x unsupported=0x%x usage=%u\n",
                  templ->width0, gex_screen(screen)->max_buffer_size,
                  templ->bind, templ->bind & ~allowed, templ->usage);
@@ -21291,8 +21225,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: texture resource refused: %s target=%u "
+         log_wrn("texture resource refused: %s target=%u "
                  "%ux%ux%u array=%u levels=%u samples=%u/%u bind=0x%x\n",
                  util_format_short_name(templ->format), templ->target,
                  templ->width0, templ->height0, templ->depth0,
@@ -21317,8 +21250,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       const uint64_t bit = 1ull << ((unsigned)templ->format % 64);
       if (templ->format < PIPE_FORMAT_COUNT && !(said[word] & bit)) {
          said[word] |= bit;
-         fprintf(stderr,
-                 "gex-wgpu: texture has no WebGPU format: %s target=%u "
+         log_wrn("texture has no WebGPU format: %s target=%u "
                  "bind=0x%x %ux%u\n",
                  util_format_short_name(templ->format), templ->target,
                  templ->bind, templ->width0, templ->height0);
@@ -21513,8 +21445,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: multisampled array refused: %u layers of %u "
+            log_wrn("multisampled array refused: %u layers of %u "
                     "wide tiles is %u, over the device's %u\n",
                     templ->array_size, resource->ms_tile_width,
                     desc.size.width, gex_screen(screen)->max_texture_2d);
@@ -21645,7 +21576,7 @@ static void
 gex_wgpu_cmd_end(void)
 {
    if (gex_wgpu_cmd_logging() && gex_wgpu_cmd_used)
-      fprintf(stderr, "gex-cmd %s\n", gex_wgpu_cmd_line);
+      log_dbg("gex-cmd %s\n", gex_wgpu_cmd_line);
    gex_wgpu_cmd_used = 0;
    gex_wgpu_cmd_line[0] = 0;
 }
@@ -21669,7 +21600,7 @@ gex_wgpu_log_upload(const char *via, unsigned width0, uint32_t offset,
          uint32_t h = 2166136261u;
          const uint8_t *b = data;
          for (size_t i = 0; i < size; ++i) { h ^= b[i]; h *= 16777619u; }
-         fprintf(stderr, "gex-big[%u] %-7s width0=%u off=%u size=%u sum=%08x\n",
+         log_dbg("gex-big[%u] %-7s width0=%u off=%u size=%u sum=%08x\n",
                  bigseq++, via, width0, offset, (unsigned)size, h);
       }
    }
@@ -21681,7 +21612,7 @@ gex_wgpu_log_upload(const char *via, unsigned width0, uint32_t offset,
        * lands between draws already recorded into the open pass replaces the
        * bytes those draws will read when the pass is finally submitted. That
        * ordering is invisible to either log on its own. */
-      fprintf(stderr, "gex-cmd UPLOAD %-6s width0=%u off=%u size=%u", via,
+      log_dbg("gex-cmd UPLOAD %-6s width0=%u off=%u size=%u", via,
               width0, offset, (unsigned)size);
       /* The values, not a checksum. A 44-byte block is one object's
        * per-instance data, and the question is whether the two paths upload
@@ -21693,11 +21624,11 @@ gex_wgpu_log_upload(const char *via, unsigned width0, uint32_t offset,
       if (size == 44) {
          float f[11];
          memcpy(f, data, sizeof(f));
-         fprintf(stderr, " =");
+         log_dbg(" =");
          for (unsigned i = 0; i < 11; ++i)
-            fprintf(stderr, " %.3f", f[i]);
+            log_dbg(" %.3f", f[i]);
       }
-      fprintf(stderr, "\n");
+      log_dbg("\n");
       return;
    }
    /* Skipping matters: the first few hundred uploads are all loading, and
@@ -21715,7 +21646,7 @@ gex_wgpu_log_upload(const char *via, unsigned width0, uint32_t offset,
       hash ^= bytes[i];
       hash *= 16777619u;
    }
-   fprintf(stderr, "gex-upload[%u] %-6s width0=%u off=%u size=%zu sum=%08x",
+   log_dbg("gex-upload[%u] %-6s width0=%u off=%u size=%zu sum=%08x",
            at, via, width0, offset, size, hash);
    /* A 44-byte upload is one object's per-instance block in SuperTuxKart --
     * i_origin, i_rotation, i_scale, i_texture_trans, i_misc_data, the
@@ -21724,11 +21655,11 @@ gex_wgpu_log_upload(const char *via, unsigned width0, uint32_t offset,
    if (size == 44) {
       float f[11];
       memcpy(f, bytes, sizeof(f));
-      fprintf(stderr, " =");
+      log_dbg(" =");
       for (unsigned i = 0; i < 11; ++i)
-         fprintf(stderr, " %.2f", f[i]);
+         log_dbg(" %.2f", f[i]);
    }
-   fprintf(stderr, "\n");
+   log_dbg("\n");
 }
 
 #define GEX_WGPU_SUBDATA_STAGE_BYTES (4u << 20)
@@ -22445,9 +22376,9 @@ gex_wgpu_buffer_subdata_inner(struct pipe_context *pipe,
        gex_wgpu_subdata_repeat(gex_resource(resource), usage, offset, size,
                                data, sub_hash, &sub_hashed)) {
       if (!gex_wgpu_subdata_skipped++)
-         fprintf(stderr, "gex-wgpu: a buffer_subdata of the bytes a buffer "
-                         "already holds is skipped (GEX_WGPU_NO_SUBDATA_DEDUP=1 "
-                         "sends them)\n");
+         log_dbg("a buffer_subdata of the bytes a buffer "
+                 "already holds is skipped (GEX_WGPU_NO_SUBDATA_DEDUP=1 "
+                 "sends them)\n");
       gex_wgpu_subdata_skipped_bytes += size;
       return;
    }
@@ -22535,8 +22466,8 @@ gex_wgpu_buffer_subdata_inner(struct pipe_context *pipe,
       /* Falls through to the shadowed path below, which copies the data in
        * and uploads from the shadow. */
       if (!gex_wgpu_shadow_cause_adopted++)
-         fprintf(stderr, "gex-wgpu: buffers written whole keep a shadow of "
-                         "the write (GEX_WGPU_ADOPT_SHADOW)\n");
+         log_dbg("buffers written whole keep a shadow of "
+                 "the write (GEX_WGPU_ADOPT_SHADOW)\n");
    }
    /* A write to the end of the buffer whose size is not whole words -- an
     * odd number of 16-bit indices, from glBufferData itself -- is whole
@@ -22741,7 +22672,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: upload into a multisampled %s texture "
+         log_wrn("upload into a multisampled %s texture "
                  "declined (WebGPU copies into none)\n",
                  util_format_short_name(resource->format));
       }
@@ -22841,8 +22772,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
        * the run, so the next thing to implement has to be readable from the
        * log rather than deduced from a line number. */
       if (!ctx->failed)
-         fprintf(stderr,
-                 "gex-wgpu: texture_subdata refused level=%u/%u usage=0x%x "
+         log_wrn("texture_subdata refused level=%u/%u usage=0x%x "
                  "box=%d,%d,%d %dx%dx%d target=%u format=%u bpp=%u "
                  "compressed=%d texture=%d stride=%u row=%llu data=%p "
                  "size=%ux%ux%u layers=%u layer_stride=%llu\n",
@@ -22904,8 +22834,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: depth upload failed for %s\n",
+            log_wrn("depth upload failed for %s\n",
                     util_format_short_name(resource->format));
          }
       }
@@ -22946,7 +22875,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: no memory to convert %s upload\n",
+            log_wrn("no memory to convert %s upload\n",
                     util_format_short_name(resource->format));
          }
          return;
@@ -23033,8 +22962,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
       static bool said;                                                        \
       if (!said) {                                                             \
          said = true;                                                          \
-         fprintf(stderr,                                                       \
-                 "gex-wgpu: sampler view refused (%s) format=%s texture=%s "   \
+         log_wrn("sampler view refused (%s) format=%s texture=%s "   \
                  "target=%u->%u levels=%u..%u layers=%u..%u\n",                \
                  why, util_format_short_name(templ->format),                   \
                  util_format_short_name(texture->format), texture->target,     \
@@ -23486,8 +23414,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
    if (templ->format != texture->format) {
       static unsigned told;
       if (told++ < 8)
-         fprintf(stderr,
-                 "gex-wgpu: view %s of %s texture (target %u->%u levels "
+         log_dbg("view %s of %s texture (target %u->%u levels "
                  "%u..%u layers %u..%u) reinterpreting=%d wgpu=%d/%d\n",
                  util_format_short_name(templ->format),
                  util_format_short_name(texture->format),
@@ -23615,8 +23542,7 @@ gex_wgpu_sampler_refused(const struct pipe_sampler_state *state,
    if (fresh && count < 8) {
       seen[count] = why;
       said[count++] = true;
-      fprintf(stderr,
-              "gex-wgpu: sampler state refused (%s): wrap=%u,%u,%u "
+      log_wrn("sampler state refused (%s): wrap=%u,%u,%u "
               "filter=%u/%u mip=%u lod=%g..%g bias=%g aniso=%u compare=%u/%u "
               "border=%g,%g,%g,%g int=%d unnorm=%d seamless=%u "
               "reduction=%u\n", why,
@@ -24111,8 +24037,7 @@ gex_wgpu_msaa_depth_pipeline(struct gex_wgpu_screen *screen,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: no depth resolve pipeline slot for WebGPU format "
+         log_wrn("no depth resolve pipeline slot for WebGPU format "
                  "%d\n", (int)format);
       }
       return false;
@@ -24190,8 +24115,7 @@ gex_wgpu_msaa_depth_pipeline(struct gex_wgpu_screen *screen,
    screen->msaa_depth[slot] =
       wgpuDeviceCreateRenderPipeline(screen->device, &desc);
    if (!screen->msaa_depth[slot])
-      fprintf(stderr,
-              "gex-wgpu: multisampled depth resolve pipeline failed for "
+      log_err("multisampled depth resolve pipeline failed for "
               "format %d (slot %d)\n", (int)format, slot);
 
    if (resolve_layout)
@@ -24233,8 +24157,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
    }
    bool ok = msaa && single && encoder && bind;
    if (!ok)
-      fprintf(stderr,
-              "gex-wgpu: depth resolve setup incomplete (msaa=%d single=%d "
+      log_wrn("depth resolve setup incomplete (msaa=%d single=%d "
               "encoder=%d bind=%d)\n", (int)!!msaa, (int)!!single,
               (int)!!encoder, (int)!!bind);
    if (ok) {
@@ -24257,7 +24180,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
          wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
       ok = pass != NULL;
       if (!pass)
-         fprintf(stderr, "gex-wgpu: depth resolve pass did not begin\n");
+         log_wrn("depth resolve pass did not begin\n");
       if (pass) {
          wgpuRenderPassEncoderSetPipeline(pass, screen->msaa_depth[slot]);
          wgpuRenderPassEncoderSetBindGroup(pass, 0, bind, 0, NULL);
@@ -24270,7 +24193,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       ok = commands != NULL;
       if (!commands)
-         fprintf(stderr, "gex-wgpu: depth resolve command buffer failed\n");
+         log_err("depth resolve command buffer failed\n");
       if (commands) {
          gex_wgpu_queue_submit(screen, 1, &commands);
          wgpuCommandBufferRelease(commands);
@@ -24284,8 +24207,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: depth resolve ran (%s %ux%u, %u samples -> 1) "
+         log_dbg("depth resolve ran (%s %ux%u, %u samples -> 1) "
                  "ok=%d dst=%p tex=%p\n", util_format_short_name(src->format),
                  src->width0, src->height0,
                  MAX2(1u, (unsigned)src->nr_samples), (int)ok,
@@ -24524,7 +24446,7 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
    }
 
    if (getenv("GEX_WGPU_DEPTH_LOG"))
-      fprintf(stderr, "gex-wgpu: write_depth %s level=%u box=%d,%d,%d "
+      log_dbg("write_depth %s level=%u box=%d,%d,%d "
               "%ux%ux%u stride=%u ok=%d first=%.4f\n",
               util_format_short_name(format), level, box->x, box->y, box->z,
               w, h, (unsigned)box->depth, src_stride, (int)ok,
@@ -24920,8 +24842,7 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                         \
-         fprintf(stderr,                                                      \
-                 "gex-wgpu: texture_map declined (%s) level=%u usage=0x%x "   \
+         log_wrn("texture_map declined (%s) level=%u usage=0x%x "   \
                  "box=%d,%d,%d %dx%dx%d target=%u format=%u\n",               \
                  why, level, usage, box->x, box->y, box->z, box->width,       \
                  box->height, box->depth, resource->target, resource->format);\
@@ -25089,8 +25010,7 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: depth resolve failed for %s\n",
+            log_wrn("depth resolve failed for %s\n",
                     util_format_short_name(resource->format));
          }
          return NULL;
@@ -25255,8 +25175,7 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
       uint8_t first[8] = {0};
       if (!said && gex_wgpu_read_mapped(readback, 0, first, MIN2(8, readback_size))) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: depth read %s res=%p tex=%p %dx%d bytes "
+         log_dbg("depth read %s res=%p tex=%p %dx%d bytes "
                  "%02x%02x %02x%02x %02x%02x %02x%02x\n",
                  util_format_short_name(resource->format), (void *)resource,
                  (void *)gex_resource(resource)->texture,
@@ -25335,8 +25254,7 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
        * mapAsync in particular is a device-level symptom rather than anything
        * wrong with this call, and telling it apart from a plain allocation
        * failure is the whole first step. */
-      fprintf(stderr,
-              "gex-wgpu: texture readback failed (%s) status=%d size=%u "
+      log_wrn("texture readback failed (%s) status=%d size=%u "
               "level=%u usage=0x%x box=%d,%d,%d %dx%dx%d target=%d format=%d "
               "detail=\"%s\"\n",
               !mapped ? "map" : !transfer ? "transfer alloc" : "data alloc",
@@ -25379,15 +25297,14 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
       /* Seven conditions, one latch. Say which, once: after the first the
        * context is failed and every later map reports the same thing. */
       if (!ctx->failed)
-         fprintf(stderr,
-                 "gex-wgpu: buffer map refused (%s) target=%d level=%u "
+         log_wrn("buffer map refused (%s) target=%d level=%u "
                  "usage=0x%x buffer=%p shadow=%p box=%d+%d width0=%u\n",
                  resource->target != PIPE_BUFFER ? "not a buffer"
                     : level != 0 ? "level != 0"
                     : !gex->buffer ? "no WGPUBuffer"
                     : box->x < 0 ? "negative offset"
                     : box->width <= 0 ? "width <= 0"
-                                      : "range past the end",
+                              : "range past the end",
                  (int)resource->target, level, usage, (void *)gex->buffer,
                  (void *)gex->shadow, box->x, box->width, resource->width0);
       gex_fail(ctx);
@@ -25596,8 +25513,7 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
             if (seen[i] == usage) { fresh = false; break; }
          if (fresh && seen_count < 32) {
             seen[seen_count++] = usage;
-            fprintf(stderr,
-                    "gex-wgpu: staged map usage=0x%x%s%s%s%s%s%s bind=0x%x "
+            log_dbg("staged map usage=0x%x%s%s%s%s%s%s bind=0x%x "
                     "range=%d+%d width0=%u\n", usage,
                     (usage & PIPE_MAP_READ) ? " READ" : "",
                     (usage & PIPE_MAP_WRITE) ? " WRITE" : "",
@@ -25659,7 +25575,7 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * tell the driver when it is written -- so the buffer joins the list every
     * submit uploads. */
    if (gex_wgpu_persist_log())
-      fprintf(stderr, "PERSIST map res=%p usage=0x%x bind=0x%x size=%u\n",
+      log_dbg("PERSIST map res=%p usage=0x%x bind=0x%x size=%u\n",
               (void *)resource, usage, resource->bind,
               (unsigned)gex->allocation_size);
    if (usage & PIPE_MAP_PERSISTENT) {
@@ -25807,8 +25723,7 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
          if (b[i]) { ++nonzero; last = i; }
       static unsigned said;
       if (said++ < 4)
-         fprintf(stderr,
-                 "gex-wgpu: staged unmap width=%d nonzero=%u (%.1f%%) "
+         log_dbg("staged unmap width=%d nonzero=%u (%.1f%%) "
                  "last_written=%u\n",
                  transfer->box.width, nonzero,
                  100.0 * nonzero / (double)transfer->box.width, last);
@@ -25926,7 +25841,7 @@ gex_wgpu_texture_unmap(struct pipe_context *pipe,
 {
    GEX_DEVICE_GUARD(gex_screen(pipe->screen));
    if (GEX_GETENV_ONCE("GEX_WGPU_MAPBOX_LOG"))
-      fprintf(stderr, "gex-mapbox: unmap usage=0x%x target=%d level=%u "
+      log_dbg("gex-mapbox: unmap usage=0x%x target=%d level=%u "
               "box=%d,%d,%d %dx%dx%d stride=%u layer_stride=%llu data=%p\n",
               transfer->usage, (int)transfer->resource->target,
               transfer->level, transfer->box.x, transfer->box.y,
@@ -26088,7 +26003,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
     * emulation costs nothing new here beyond noticing that it applies. */
    if (gex_resource(resource)->ms_tile_layers) {
       if (getenv("GEX_WGPU_MSA_LOG"))
-         fprintf(stderr, "gex-msa: tiled clear layer %u tile_x=%u\n",
+         log_dbg("gex-msa: tiled clear layer %u tile_x=%u\n",
                  dst->first_layer, ctx->ms_tile_x);
       if (!ctx->blitter) {
          gex_decline(ctx);
@@ -26325,22 +26240,6 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
       gex_decline(ctx);
       return;
    }
-   {
-      /* What the depth buffer is actually cleared to, once per value. A
-       * buffer cleared to 0 rejects every fragment under a LESS test while
-       * leaving anything that does not depth-test -- a skybox, a HUD --
-       * perfectly visible. */
-      static double told[4];
-      static unsigned told_count;
-      bool fresh = true;
-      for (unsigned i = 0; i < told_count; ++i)
-         if (told[i] == depth) { fresh = false; break; }
-      if (fresh && told_count < 4) {
-         told[told_count++] = depth;
-         fprintf(stderr, "gex-wgpu: depth cleared to %.4f (flags=0x%x)\n",
-                 depth, clear_flags);
-      }
-   }
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    /* The bound slice, not the whole texture. A NULL descriptor views every
     * level and layer, and WebGPU refuses an attachment with more than one
@@ -26528,8 +26427,7 @@ gex_wgpu_refuse_query(unsigned query_type, unsigned index, const char *why)
    const unsigned word = key >> 5, bit = 1u << (key & 31);
    if (word < ARRAY_SIZE(said) && !(said[word] & bit)) {
       said[word] |= bit;
-      fprintf(stderr,
-              "gex-wgpu: query refused: pipe type %u index %u (%s). st turns "
+      log_wrn("query refused: pipe type %u index %u (%s). st turns "
               "this into GL_OUT_OF_MEMORY from glBeginQuery.\n",
               query_type, index, why);
    }
@@ -26814,8 +26712,7 @@ gex_wgpu_begin_query(struct pipe_context *pipe, struct pipe_query *q)
       const unsigned key = (unsigned)(query->type & 31);
       if (!(said & (1u << key))) {
          said |= 1u << key;
-         fprintf(stderr,
-                 "gex-wgpu: glBeginQuery refused: pipe type %u index %u (%s). "
+         log_wrn("glBeginQuery refused: pipe type %u index %u (%s). "
                  "st turns this into GL_OUT_OF_MEMORY.\n",
                  query->type, query->index,
                  slot < 0 ? "no slot for this query type"
@@ -27523,8 +27420,8 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
     * tex instructions and asserted there, killing the application. */
    if (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
        !gex_wgpu_split_combined_samplers(nir)) {
-      fprintf(stderr, "gex-wgpu: compute shader rejected: could not split a "
-                      "combined sampler\n");
+      log_err("compute shader rejected: could not split a "
+              "combined sampler\n");
       ralloc_free(nir);
       FREE(compute);
       return NULL;
@@ -27540,7 +27437,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
                                        gex_screen(pipe->screen)
                                           ->max_uniform_buffers,
                                        why, sizeof(why))) {
-         fprintf(stderr, "gex-wgpu: compute shader rejected: %s\n",
+         log_err("compute shader rejected: %s\n",
                  why[0] ? why : "(no reason recorded)");
          ralloc_free(nir);
          FREE(compute);
@@ -27572,7 +27469,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
       if (seen)
          continue;
       if (compute->binding_count >= ARRAY_SIZE(compute->bindings)) {
-         fprintf(stderr, "gex-wgpu: compute shader rejected: more than %u "
+         log_err("compute shader rejected: more than %u "
                  "blocks\n", (unsigned)ARRAY_SIZE(compute->bindings));
          ralloc_free(nir);
          FREE(compute);
@@ -27605,11 +27502,11 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
    }
 
    if (getenv("GEX_WGPU_COMPUTE_LAYOUT_TRACE")) {
-      fprintf(stderr, "gex-cvars: num_ubos=%u num_ssbos=%u\n",
+      log_dbg("gex-cvars: num_ubos=%u num_ssbos=%u\n",
               nir->info.num_ubos, nir->info.num_ssbos);
       nir_foreach_variable_with_modes(var, nir,
                                       nir_var_mem_ubo | nir_var_mem_ssbo)
-         fprintf(stderr, "gex-cvars:   %s '%s' loc=%u binding=%u set=%u\n",
+         log_dbg("gex-cvars:   %s '%s' loc=%u binding=%u set=%u\n",
                  var->data.mode == nir_var_mem_ssbo ? "ssbo" : "ubo ",
                  var->name ? var->name : "(anon)", var->data.driver_location,
                  var->data.binding, var->data.descriptor_set);
@@ -27638,7 +27535,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
                continue;
             if (compute->buftex_count >= GEX_WGPU_MAX_BUFFER_TEXTURES ||
                 slot >= GEX_WGPU_MAX_BUFFER_TEXTURES) {
-               fprintf(stderr, "gex-wgpu: compute shader rejected: texture "
+               log_err("compute shader rejected: texture "
                        "buffer slot=%u count=%u max=%u\n", slot,
                        compute->buftex_count,
                        (unsigned)GEX_WGPU_MAX_BUFFER_TEXTURES);
@@ -27674,7 +27571,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
          if (compute->texture_count >= GEX_WGPU_MAX_SAMPLERS ||
              slot >= GEX_WGPU_MAX_SAMPLERS ||
              view_dimension == WGPUTextureViewDimension_Undefined) {
-            fprintf(stderr, "gex-wgpu: compute shader rejected: texture slot "
+            log_err("compute shader rejected: texture slot "
                     "%u dim %u is not one this driver can bind\n", slot,
                     (unsigned)dim);
             ralloc_free(nir);
@@ -27735,7 +27632,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
             continue;
          if (compute->sampler_count >= GEX_WGPU_MAX_SAMPLERS ||
              slot >= GEX_WGPU_MAX_SAMPLERS) {
-            fprintf(stderr, "gex-wgpu: compute shader rejected: sampler slot "
+            log_err("compute shader rejected: sampler slot "
                     "%u above max\n", slot);
             ralloc_free(nir);
             FREE(compute);
@@ -27842,7 +27739,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
              compute->images.packed_bindings, compute->images.packed_formats,
              compute->images.packed_write, MESA_SHADER_COMPUTE, why,
              sizeof(why))) {
-         fprintf(stderr, "gex-wgpu: compute packed image lowering: %s\n",
+         log_wrn("compute packed image lowering: %s\n",
                  why[0] ? why : "failed");
          ralloc_free(nir);
          FREE(compute);
@@ -27865,7 +27762,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
    compute->module =
       gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
    if (!compute->module) {
-      fprintf(stderr, "gex-wgpu: compute shader rejected: %s\n",
+      log_err("compute shader rejected: %s\n",
               error ? error : "unknown");
       free(error);
       FREE(compute);
@@ -27929,7 +27826,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
               screen, images->dimensions[i],
               gex_wgpu_storage_texture_format(format), images->access[i]);
       if (!*out_view) {
-         fprintf(stderr, "gex-wgpu: %s declined (no stand-in for image %u)\n",
+         log_wrn("%s declined (no stand-in for image %u)\n",
                  stage_name, slot);
          return false;
       }
@@ -27945,7 +27842,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
       image_texture = gex_wgpu_image_alias(
          ctx, iv, images->access[i] != WGPUStorageTextureAccess_WriteOnly);
       if (!image_texture) {
-         fprintf(stderr, "gex-wgpu: %s declined (no alias for image %u at %s "
+         log_wrn("%s declined (no alias for image %u at %s "
                  "over %s)\n", stage_name, slot,
                  util_format_short_name(iv->format),
                  util_format_short_name(iv->resource->format));
@@ -27982,7 +27879,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
        * -- a slice of a 3D texture bound as a non-layered image2D is one,
        * since a 3D texture has one array layer and no 2D view of a slice --
        * and that is a missing feature, not a broken device. */
-      fprintf(stderr, "gex-wgpu: %s declined (no image view for slot %u: "
+      log_wrn("%s declined (no image view for slot %u: "
               "level %u layers %u..%u of a %u-layer %s)\n", stage_name, slot,
               iv->u.tex.level, iv->u.tex.first_layer, iv->u.tex.last_layer,
               iv->resource->array_size,
@@ -28034,7 +27931,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (image unit %u is "
+            log_wrn("dispatch declined (image unit %u is "
                     "%s, which WebGPU cannot take as a storage texture, and "
                     "the shader declared no format to store through)\n",
                     compute->images.slots[i],
@@ -28134,7 +28031,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (packing an "
+            log_wrn("dispatch declined (packing an "
                     "unformatted image: %s)\n", why[0] ? why : "failed");
          }
          ralloc_free(clone);
@@ -28159,7 +28056,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (%s)\n",
+            log_wrn("dispatch declined (%s)\n",
                     why[0] ? why : "texture buffer lowering");
          }
          ralloc_free(clone);
@@ -28173,7 +28070,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: compute variant compile failed: %s\n",
+         log_err("compute variant compile failed: %s\n",
                  error ? error : "unknown");
       }
       free(error);
@@ -28338,8 +28235,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: dispatch declined (no compute shader; it "
-                         "was refused when created)\n");
+         log_wrn("dispatch declined (no compute shader; it "
+                 "was refused when created)\n");
       }
       return;
    }
@@ -28370,8 +28267,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       const void *map = pipe->buffer_map(pipe, info->indirect, 0,
                                          PIPE_MAP_READ, &box, &transfer);
       if (!map) {
-         fprintf(stderr, "gex-wgpu: indirect dispatch could not read its "
-                         "argument buffer\n");
+         log_wrn("indirect dispatch could not read its "
+                 "argument buffer\n");
          gex_fail(ctx);
          return;
       }
@@ -28423,7 +28320,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: compute %s block %u has no buffer "
+            log_dbg("compute %s block %u has no buffer "
                     "bound%s\n", from_constants ? "uniform" : "storage",
                     block->slot,
                     from_constants ? "" : "; reading zeros");
@@ -28537,7 +28434,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: compute texture buffer %u has no "
+            log_dbg("compute texture buffer %u has no "
                     "buffer bound; reading zero\n", slot);
          }
          buftex_buffer = gex_wgpu_placeholder_storage(ctx, 0);
@@ -28626,7 +28523,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (no buffer for "
+            log_wrn("dispatch declined (no buffer for "
                     "packed compute image %u)\n", slot);
          }
          goto release_views;
@@ -28736,7 +28633,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (no view for compute "
+            log_wrn("dispatch declined (no view for compute "
                     "texture %u)\n", slot);
          }
          goto release_views;
@@ -28776,7 +28673,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: dispatch declined (no sampler for "
+               log_wrn("dispatch declined (no sampler for "
                        "compute slot %u)\n", slot);
             }
             goto release_views;
@@ -28860,12 +28757,12 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          else if (entries[i].buffer.type == WGPUBufferBindingType_Uniform)
             ++uniform;
       }
-      fprintf(stderr, "gex-clayout: entries=%u storage=%u uniform=%u "
+      log_dbg("gex-clayout: entries=%u storage=%u uniform=%u "
               "(blocks=%u images=%u textures=%u)\n", count, storage, uniform,
               compute->binding_count, compute->images.count,
               compute->texture_count);
       for (unsigned i = 0; i < compute->binding_count; ++i)
-         fprintf(stderr, "gex-clayout:   block[%u] binding=%u slot=%u kind=%u "
+         log_dbg("gex-clayout:   block[%u] binding=%u slot=%u kind=%u "
                  "readonly=%d required=%u\n", i,
                  compute->bindings[i].binding, compute->bindings[i].slot,
                  compute->bindings[i].kind, (int)compute->bindings[i].readonly,
@@ -28889,7 +28786,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (%u storage buffers, "
+            log_wrn("dispatch declined (%u storage buffers, "
                     "the device takes %u per stage)\n", storage_buffers,
                     screen->max_storage_buffers);
          }
@@ -28923,8 +28820,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: dispatch declined (no compute module for "
-                         "this sampler state)\n");
+         log_wrn("dispatch declined (no compute module for "
+                 "this sampler state)\n");
       }
       wgpuBindGroupLayoutRelease(layout);
       wgpuPipelineLayoutRelease(pipeline_layout);
@@ -29008,7 +28905,7 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    if (gex_wgpu_persist_log())
-      fprintf(stderr, "PERSIST barrier flags=0x%x persistent_count=%u\n",
+      log_dbg("PERSIST barrier flags=0x%x persistent_count=%u\n",
               flags, ctx->persistent_count);
    gex_wgpu_submit_pending(ctx);
    /* Everything this driver submits goes to one WebGPU queue in order, so
@@ -29677,8 +29574,7 @@ gex_wgpu_render_cond_passes(struct gex_wgpu_context *ctx)
     * conditional draw inverted, which looks like an application bug.
     * GEX_WGPU_CONDRENDER_LOG=1. */
    if (GEX_GETENV_ONCE("GEX_WGPU_CONDRENDER_LOG"))
-      fprintf(stderr,
-              "gex-wgpu: render condition type=%u u64=%llu b=%d nonzero=%d "
+      log_dbg("render condition type=%u u64=%llu b=%d nonzero=%d "
               "inverted=%d -> %s\n", query->type,
               (unsigned long long)result.u64, (int)result.b, (int)nonzero,
               (int)ctx->render_cond_cond, passes ? "draw" : "skip");
@@ -29728,19 +29624,18 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
           gex_wgpu_texture_format(util_format_linear(src->format)));
    if (!gex_dst->texture || !gex_src->texture || !same_bytes ||
        box->width <= 0 || (flip_y && box->depth != 1)) {
-      fprintf(stderr,
-              "gex-wgpu: copy region refused (%s) dst_target=%d src_target=%d "
+      log_wrn("copy region refused (%s) dst_target=%d src_target=%d "
               "dst_format=%d src_format=%d box=%d,%d,%d %dx%dx%d dst=%u,%u,%u "
               "levels=%u<-%u\n",
               !gex_dst->texture
                  ? (dst->target == PIPE_BUFFER ? "destination is a buffer"
-                                               : "destination has no texture")
+                                       : "destination has no texture")
                  : !gex_src->texture
                     ? (src->target == PIPE_BUFFER ? "source is a buffer"
-                                                  : "source has no texture")
+                                          : "source has no texture")
                  : !same_bytes ? "format mismatch"
                  : box->width <= 0 ? "width <= 0"
-                                   : "flipping copy of more than one slice",
+                           : "flipping copy of more than one slice",
               (int)dst->target, (int)src->target, (int)dst->format,
               (int)src->format, box->x, box->y, box->z, box->width,
               box->height, box->depth, dstx, dsty, dstz, dst_level, src_level);
@@ -29800,7 +29695,7 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
           w != src_w || h != src_h || w != dst_w || h != dst_h) {
          GEX_SAY_ONCE_PER((uint32_t)src->format * 131u + w * 17u + h * 7u +
                           (uint32_t)box->x * 3u + (uint32_t)box->y) {
-            fprintf(stderr, "gex-wgpu: copy declined (a %s copy must take the "
+            log_wrn("copy declined (a %s copy must take the "
                     "whole subresource; asked for %ux%u at %d,%d of a %ux%u "
                     "level into %u,%u of a %ux%u one)\n",
                     util_format_short_name(src->format), w, h, box->x, box->y,
@@ -29852,7 +29747,7 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       copy_log = value && *value && *value != '0';
    }
    if (copy_log)
-      fprintf(stderr, "gex-wgpu: copy_region src=%p dst=%p flip=%d\n",
+      log_dbg("copy_region src=%p dst=%p flip=%d\n",
               (void *)gex_src->texture, (void *)gex_dst->texture, (int)flip_y);
    if (gex_src->texture == gex_dst->texture) {
       WGPUTextureDescriptor scratch_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -30151,8 +30046,7 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
    if (!gex_dst->buffer || !gex_src->buffer ||
        src_offset + size > gex_src->allocation_size ||
        dst_offset + size > gex_dst->allocation_size) {
-      fprintf(stderr,
-              "gex-wgpu: buffer copy refused: %u bytes %u -> %u of %u/%u\n",
+      log_wrn("buffer copy refused: %u bytes %u -> %u of %u/%u\n",
               (unsigned)size, (unsigned)src_offset, (unsigned)dst_offset,
               (unsigned)gex_src->allocation_size,
               (unsigned)gex_dst->allocation_size);
@@ -30417,7 +30311,7 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
    if (util_format_is_pure_integer(src->format) ||
        util_format_is_pure_integer(dst->format)) {
       GEX_SAY_ONCE_PER(src->format) {
-         fprintf(stderr, "gex-wgpu: resolve refused: %s is an integer format, "
+         log_wrn("resolve refused: %s is an integer format, "
                  "which WebGPU cannot resolve\n",
                  util_format_short_name(src->format));
       }
@@ -30427,8 +30321,7 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
       GEX_SAY_ONCE_PER((uint32_t)dst->format * 131u +
                        (uint32_t)src->format * 17u + dst_level * 7u +
                        src_level) {
-         fprintf(stderr,
-                 "gex-wgpu: resolve refused: dst %s level %u, src %s level %u\n",
+         log_wrn("resolve refused: dst %s level %u, src %s level %u\n",
                  util_format_short_name(dst->format), dst_level,
                  util_format_short_name(src->format), src_level);
       }
@@ -30567,8 +30460,7 @@ gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
                           (uint32_t)info->src.format * 17u +
                           (uint32_t)info->src.resource->target * 7u +
                           info->src.level) {
-            fprintf(stderr,
-                    "gex-wgpu: blit declined (no sampler view for the source: "
+            log_wrn("blit declined (no sampler view for the source: "
                     "%s as %s, target %d, level %u of %u)\n",
                     util_format_short_name(info->src.resource->format),
                     util_format_short_name(info->src.format),
@@ -30933,7 +30825,7 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
       GEX_SAY_ONCE_PER((uint32_t)info->src.format * 131u +
                        (uint32_t)info->dst.format * 17u +
                        (uint32_t)src->format * 7u + (uint32_t)dst->format)
-         fprintf(stderr, "gex-wgpu: flipping blit copied by rows for its "
+         log_dbg("flipping blit copied by rows for its "
                  "formats (%s as %s -> %s as %s)\n",
                  util_format_short_name(src->format),
                  util_format_short_name(info->src.format),
@@ -31023,8 +30915,8 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
    gdst->texture_written = true;
    gdst->write_serial++;
    if (gex_wgpu_flip_draws++ == 0)
-      fprintf(stderr, "gex-wgpu: flipping blits are drawn (%ux%u %s; "
-                      "GEX_WGPU_NO_FLIP_DRAW=1 copies them by row)\n",
+      log_dbg("flipping blits are drawn (%ux%u %s; "
+              "GEX_WGPU_NO_FLIP_DRAW=1 copies them by row)\n",
               info->dst.box.width, info->dst.box.height,
               util_format_short_name(format));
    if (ctx->batch_touched_overflowed)
@@ -31055,8 +30947,7 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * level's content everywhere is a question about src.level and nothing
     * else, and no other log here answers it. */
    if (info && getenv("GEX_WGPU_BLIT_LOG"))
-      fprintf(stderr,
-              "gex-wgpu: blit src l%u %ux%u+%d,%d %s -> dst l%u %ux%u+%d,%d %s "
+      log_dbg("blit src l%u %ux%u+%d,%d %s -> dst l%u %ux%u+%d,%d %s "
               "filter=%d mask=0x%x\n",
               info->src.level, info->src.box.width, info->src.box.height,
               info->src.box.x, info->src.box.y,
@@ -31082,7 +30973,7 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (info->src.resource && info->dst.resource &&
        gex_resource(info->src.resource)->ms_tile_layers) {
       if (getenv("GEX_WGPU_MSA_LOG"))
-         fprintf(stderr, "gex-msa: tiled resolve src layer %u -> dst %ux%u\n",
+         log_dbg("gex-msa: tiled resolve src layer %u -> dst %ux%u\n",
                  info->src.box.z, info->dst.box.width, info->dst.box.height);
       gex_wgpu_blit_with_blitter(ctx, info);
       return;
@@ -31108,8 +30999,8 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: multisample resolve of %s keeps depth "
-                            "and drops stencil\n",
+            log_wrn("multisample resolve of %s keeps depth "
+                    "and drops stencil\n",
                     util_format_short_name(info->src.format));
          }
       }
@@ -31280,8 +31171,7 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
                        (uint32_t)info->scissor_enable * 1013u +
                        (uint32_t)info->swizzle_enable * 2027u +
                        (uint32_t)info->alpha_blend * 4051u) {
-         fprintf(stderr,
-                 "gex-wgpu: blit sent to u_blitter: %ux%u->%ux%u %s->%s "
+         log_dbg("blit sent to u_blitter: %ux%u->%ux%u %s->%s "
                  "scissor=%d swizzle=%d blend=%d cond=%d wr=%u mask=0x%x\n",
                  info->src.box.width, info->src.box.height,
                  info->dst.box.width, info->dst.box.height,
@@ -31446,7 +31336,7 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
       if (res->ms_tile_layers) {
          ctx->ms_tile_x = ctx->color_layers[i] * res->ms_tile_width;
          if (getenv("GEX_WGPU_MSA_LOG"))
-            fprintf(stderr, "gex-msa: tile_x=%u from attachment %u layer %u "
+            log_dbg("gex-msa: tile_x=%u from attachment %u layer %u "
                     "(count=%u width=%u layers=%u)\n", ctx->ms_tile_x, i,
                     ctx->color_layers[i], ctx->color_count,
                     res->ms_tile_width, res->ms_tile_layers);
@@ -31521,8 +31411,7 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
                                                     : NULL;
             if (why) {
                if (!ctx->failed)
-                  fprintf(stderr,
-                          "gex-wgpu: colour target %u refused (%s) fb=%ux%u "
+                  log_wrn("colour target %u refused (%s) fb=%ux%u "
                           "surface=%s texture=%s %ux%u level=%u "
                           "layers=%u..%u\n",
                           i, why, state->width, state->height,
@@ -31624,8 +31513,7 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr,
-                       "gex-wgpu: colour target %u dropped: %s costs %u "
+               log_wrn("colour target %u dropped: %s costs %u "
                        "(align %u), %u already spent of %u bytes per sample\n",
                        i, util_format_short_name(color_formats[i]), bytes,
                        alignment, spent, budget);
@@ -31730,8 +31618,8 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: attachment-less framebuffer asked for "
-                            "%u layers; only layer 0 is rasterized\n",
+            log_dbg("attachment-less framebuffer asked for "
+                    "%u layers; only layer 0 is rasterized\n",
                     (unsigned)state->layers);
          }
       }
@@ -31746,8 +31634,8 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: could not allocate the %ux%u stand-in "
-                            "for an attachment-less framebuffer\n",
+            log_wrn("could not allocate the %ux%u stand-in "
+                    "for an attachment-less framebuffer\n",
                     state->width, state->height);
          }
       }
@@ -32015,12 +31903,12 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
    }
    if (GEX_GETENV_ONCE("GEX_WGPU_XFB_DEBUG")) {
       const nir_xfb_info *dbg = nir->xfb_info;
-      fprintf(stderr, "gex-xfb: so_mask=0x%x failed=%d outputs=%u written=0x%x\n",
+      log_dbg("gex-xfb: so_mask=0x%x failed=%d outputs=%u written=0x%x\n",
               state.so_mask, (int)state.failed,
               dbg ? dbg->output_count : 0u,
               dbg ? dbg->buffers_written : 0u);
       for (unsigned o = 0; dbg && o < dbg->output_count; ++o)
-         fprintf(stderr, "gex-xfb:   out[%u] loc=%u buffer=%u offset=%u mask=0x%x stride=%u\n",
+         log_dbg("gex-xfb:   out[%u] loc=%u buffer=%u offset=%u mask=0x%x stride=%u\n",
                  o, dbg->outputs[o].location, dbg->outputs[o].buffer,
                  dbg->outputs[o].offset, dbg->outputs[o].component_mask,
                  dbg->buffers[dbg->outputs[o].buffer].stride);
@@ -32104,7 +31992,7 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
              vs->capture_images.packed_bindings, resolved,
              vs->capture_images.packed_write, MESA_SHADER_VERTEX, why,
              sizeof(why))) {
-         fprintf(stderr, "gex-wgpu: no capture variant for a vertex shader "
+         log_wrn("no capture variant for a vertex shader "
                  "with a format-less packed image (%s)\n",
                  why[0] ? why : "failed");
          ralloc_free(nir);
@@ -32122,7 +32010,7 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
    {
       const char *why = NULL;
       if (!gex_wgpu_collect_stage_textures(nir, &variant->textures, &why)) {
-         fprintf(stderr, "gex-wgpu: no capture variant for a vertex shader "
+         log_wrn("no capture variant for a vertex shader "
                  "that samples (%s)\n", why ? why : "unknown");
          ralloc_free(nir);
          FREE(variant);
@@ -32145,15 +32033,15 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
     * sampler: the lowering reads a missing sampler as texelFetch-only and
     * leaves a sampled image behind for Tint to reject. */
    if (GEX_GETENV_ONCE("GEX_WGPU_CAPTEX_LOG")) {
-      fprintf(stderr, "gex-captex: int_sampled=0x%04x tex=%u:",
+      log_dbg("gex-captex: int_sampled=0x%04x tex=%u:",
               vs->integer_sampled_slots, variant->textures.count);
       for (unsigned i = 0; i < variant->textures.count; ++i) {
          const unsigned slot = variant->textures.slots[i];
-         fprintf(stderr, " [%u]view=%d samp=%d", slot,
+         log_dbg(" [%u]view=%d samp=%d", slot,
                  ctx->vertex_sampler_views[slot] ? 1 : 0,
                  ctx->vertex_samplers[slot] ? 1 : 0);
       }
-      fprintf(stderr, "\n");
+      log_dbg("\n");
    }
    if (wants_variant) {
       if (!gex_wgpu_lower_texture_variant(nir, variant->textures.count,
@@ -32190,7 +32078,7 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
    variant->module = gex_wgpu_compile_nir(&ctx->base, nir,
                                           MESA_SHADER_COMPUTE, false, false, &error);
    if (!variant->module) {
-      fprintf(stderr, "gex-wgpu: capture shader rejected: %s\n",
+      log_err("capture shader rejected: %s\n",
               error ? error : "unknown");
       free(error);
       FREE(variant);
@@ -32425,7 +32313,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
    }
    if (!kept) {
       if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-         fprintf(stderr, "gex-wgpu: capture variant: no varying_nir kept\n");
+         log_wrn("capture variant: no varying_nir kept\n");
       return NULL;
    }
 
@@ -32439,7 +32327,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
    }
    if (!nir) {
       if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-         fprintf(stderr, "gex-wgpu: capture variant: clone failed\n");
+         log_wrn("capture variant: clone failed\n");
       return NULL;
    }
 
@@ -32493,7 +32381,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
       gex_wgpu_emit_varying_stores(nir, &state, gex_wgpu_capture_slot_of);
    if (!stores_ok) {
       if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-         fprintf(stderr, "gex-wgpu: capture variant failed (%s) slots=%u\n",
+         log_wrn("capture variant failed (%s) slots=%u\n",
                  state.failed ? "input lowering" : "varying stores",
                  varyings->count);
       ralloc_free(nir);
@@ -32602,8 +32490,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr,
-                       "gex-wgpu: no varying variant for a vertex shader with "
+               log_wrn("no varying variant for a vertex shader with "
                        "a format-less packed image (its format comes from the "
                        "image unit, which this variant is not keyed on)\n");
             }
@@ -32628,7 +32515,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
                  * test still passed, the worst of both. */
                 variant->images.packed_write, MESA_SHADER_COMPUTE, why_packed,
                 sizeof(why_packed))) {
-            fprintf(stderr, "gex-wgpu: no varying variant for a vertex shader "
+            log_wrn("no varying variant for a vertex shader "
                     "with a packed image (%s)\n",
                     why_packed[0] ? why_packed : "failed");
             FREE(variant);
@@ -32637,7 +32524,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
          }
       }
       if (!gex_wgpu_collect_stage_textures(nir, &variant->textures, &why)) {
-         fprintf(stderr, "gex-wgpu: no capture variant for a vertex shader "
+         log_wrn("no capture variant for a vertex shader "
                  "that samples (%s)\n", why ? why : "unknown");
          ralloc_free(nir);
          FREE(variant);
@@ -32658,7 +32545,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
              variant->textures.buftex_slots,
              variant->textures.buftex_bindings, MESA_SHADER_COMPUTE,
              want_buftex, why_buftex, sizeof(why_buftex))) {
-         fprintf(stderr, "gex-wgpu: no varying variant for a vertex shader "
+         log_wrn("no varying variant for a vertex shader "
                  "with a texture buffer (%s)\n",
                  why_buftex[0] ? why_buftex : "failed");
          FREE(variant);
@@ -32703,7 +32590,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
    variant->module = gex_wgpu_compile_nir(&ctx->base, nir,
                                           MESA_SHADER_COMPUTE, false, false, &error);
    if (!variant->module) {
-      fprintf(stderr, "gex-wgpu: varying shader rejected: %s\n",
+      log_err("varying shader rejected: %s\n",
               error ? error : "unknown");
       free(error);
       FREE(variant);
@@ -33495,7 +33382,7 @@ gex_wgpu_line_prefix_module(struct gex_wgpu_context *ctx)
       gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false,
                            false, &error);
    if (!screen->line_prefix_module)
-      fprintf(stderr, "gex-wgpu: line prefix shader failed to compile: %s\n",
+      log_err("line prefix shader failed to compile: %s\n",
               error ? error : "unknown");
    FREE(error);
    return screen->line_prefix_module;
@@ -33769,8 +33656,8 @@ gex_wgpu_line_quad_get(struct gex_wgpu_context *ctx,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: could not build the wide-line quad "
-                         "shader; lines stay one pixel wide\n");
+         log_wrn("could not build the wide-line quad "
+                 "shader; lines stay one pixel wide\n");
       }
       FREE(quad);
       return NULL;
@@ -33887,7 +33774,7 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
       ? 2 * n - util_bitcount(flat_mask & BITFIELD_MASK(n)) + 1 : n;
    if (!n || needed > GEX_WGPU_MAX_VERTEX_ELEMENTS) {
       if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-         fprintf(stderr, "gex-wgpu: replay layout too wide (n=%u needed=%u "
+         log_wrn("replay layout too wide (n=%u needed=%u "
                  "lerp=%d)\n", n, needed, (int)lerp);
       return NULL;
    }
@@ -33909,7 +33796,7 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
       ? gex_wgpu_create_shader_state(&ctx->base, &state, MESA_SHADER_VERTEX)
       : NULL;
    if (!replay->shader && GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-      fprintf(stderr, "gex-wgpu: replay shader rejected (lerp=%d n=%u "
+      log_err("replay shader rejected (lerp=%d n=%u "
               "mask=0x%x): %s\n", (int)lerp, n, flat_mask,
               state.error_message ? state.error_message : "no message");
    free(state.error_message);
@@ -33959,7 +33846,7 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
    ctx->flat_replays = replay;
    if ((!replay->shader || !replay->elements) &&
        GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-      fprintf(stderr, "gex-wgpu: replay incomplete (shader=%d elements=%d "
+      log_wrn("replay incomplete (shader=%d elements=%d "
               "lerp=%d n=%u at=%u)\n", replay->shader ? 1 : 0,
               replay->elements ? 1 : 0, (int)lerp, n, at);
    return replay->shader && replay->elements ? replay : NULL;
@@ -34171,7 +34058,7 @@ gex_wgpu_gs_build_module(struct pipe_context *pipe, struct gex_wgpu_gs *gs,
    WGPUShaderModule module =
       gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
    if (!module)
-      fprintf(stderr, "gex-wgpu: geometry shader rejected: %s\n",
+      log_err("geometry shader rejected: %s\n",
               error ? error : "unknown");
    free(error);
    return module;
@@ -34296,7 +34183,7 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
        * have a BindGroupLayout for this index". */
              gs->textures.buftex_bindings, MESA_SHADER_COMPUTE, want_buftex,
              why, sizeof(why))) {
-         fprintf(stderr, "gex-wgpu: no geometry variant for a texture buffer "
+         log_wrn("no geometry variant for a texture buffer "
                  "(%s)\n", why[0] ? why : "failed");
          ralloc_free(clone);
          return NULL;
@@ -34809,7 +34696,7 @@ gex_wgpu_tess_finish_module(struct pipe_context *pipe, nir_shader *nir,
    WGPUShaderModule module =
       gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
    if (!module)
-      fprintf(stderr, "gex-wgpu: %s rejected: %s\n", what,
+      log_err("%s rejected: %s\n", what,
               error ? error : "unknown");
    free(error);
    return module;
@@ -34845,7 +34732,7 @@ gex_wgpu_tcs_module(struct pipe_context *pipe, nir_shader *nir,
    nir_shader_intrinsics_pass(nir, gex_wgpu_tess_builtin,
                               nir_metadata_control_flow, &state);
    if (state.failed) {
-      fprintf(stderr, "gex-wgpu: tessellation control shader refused (%s)\n",
+      log_wrn("tessellation control shader refused (%s)\n",
               state.refusal ? state.refusal : "unknown");
       ralloc_free(nir);
       return NULL;
@@ -34900,8 +34787,7 @@ gex_wgpu_tes_module(struct pipe_context *pipe, nir_shader *nir,
    emit.varying_out = out_block;
    if (state.failed ||
        !gex_wgpu_emit_varying_stores(nir, &emit, gex_wgpu_tess_slot_of)) {
-      fprintf(stderr,
-              "gex-wgpu: tessellation evaluation shader refused (%s)\n",
+      log_wrn("tessellation evaluation shader refused (%s)\n",
               state.refusal ? state.refusal : "could not write its varyings");
       ralloc_free(nir);
       return NULL;
@@ -34961,7 +34847,7 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
              nir, tes->textures.buftex_count, tes->textures.buftex_slots,
              tes->textures.buftex_bindings, MESA_SHADER_COMPUTE,
              want_buftex, why, sizeof(why))) {
-         fprintf(stderr, "gex-wgpu: no tessellation evaluation variant for a "
+         log_wrn("no tessellation evaluation variant for a "
                  "texture buffer (%s)\n", why[0] ? why : "failed");
          ralloc_free(nir);
          return NULL;
@@ -35188,8 +35074,7 @@ gex_wgpu_create_tcs_state(struct pipe_context *pipe,
             mutable_state,
             "gex_wgpu could not lower a packed image for the tessellation "
             "control stage");
-         fprintf(stderr,
-                 "gex-wgpu: tessellation control packed image lowering: %s\n",
+         log_wrn("tessellation control packed image lowering: %s\n",
                  why[0] ? why : "failed");
          ralloc_free(nir);
       FREE(tcs);
@@ -35269,7 +35154,7 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
              clone, tcs->textures.buftex_count, tcs->textures.buftex_slots,
              tcs->textures.buftex_bindings, MESA_SHADER_COMPUTE,
              want_buftex, why, sizeof(why))) {
-         fprintf(stderr, "gex-wgpu: no tessellation control variant for a "
+         log_wrn("no tessellation control variant for a "
                  "texture buffer (%s)\n", why[0] ? why : "failed");
          ralloc_free(clone);
          return NULL;
@@ -35352,7 +35237,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
       unsigned outs = 0;
       nir_foreach_variable_with_modes(var, nir, nir_var_shader_out)
          ++outs;
-      fprintf(stderr, "gex-tes: create: out vars=%u written=0x%llx point_mode="
+      log_dbg("gex-tes: create: out vars=%u written=0x%llx point_mode="
               "%d spacing=%u domain=%u\n", outs,
               (unsigned long long)nir->info.outputs_written,
               (int)nir->info.tess.point_mode, nir->info.tess.spacing,
@@ -35440,13 +35325,13 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
        * writing its own gl_Position needs from it. The draw gives its output
        * buffer the same minimum stride the other three already take. */
       if (getenv("GEX_WGPU_TESS_LOG")) {
-         fprintf(stderr, "gex-tes: no outputs; variables follow\n");
+         log_dbg("gex-tes: no outputs; variables follow\n");
          nir_foreach_variable_with_modes(var, nir, nir_var_shader_out)
-            fprintf(stderr, "gex-tes:   out '%s' loc=%u type=%s\n",
+            log_dbg("gex-tes:   out '%s' loc=%u type=%s\n",
                     var->name ? var->name : "(anon)",
                     (unsigned)var->data.location,
                     glsl_get_type_name(var->type));
-         fprintf(stderr, "gex-tes: outputs_written=0x%llx\n",
+         log_dbg("gex-tes: outputs_written=0x%llx\n",
                  (unsigned long long)nir->info.outputs_written);
       }
    }
@@ -35517,8 +35402,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
             mutable_state,
             "gex_wgpu could not lower a packed image for the tessellation "
             "evaluation stage");
-         fprintf(stderr,
-                 "gex-wgpu: tessellation evaluation packed image "
+         log_wrn("tessellation evaluation packed image "
                  "lowering: %s\n",
                  why[0] ? why : "failed");
          ralloc_free(nir);
@@ -35892,7 +35776,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
          gex_wgpu_set_compile_error(
             mutable_state,
             "gex_wgpu could not lower a packed image for the geometry stage");
-         fprintf(stderr, "gex-wgpu: geometry packed image lowering: %s\n",
+         log_wrn("geometry packed image lowering: %s\n",
                  why[0] ? why : "failed");
          ralloc_free(nir);
       free(gs->xfb);
@@ -35939,14 +35823,14 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
    NIR_PASS(_, nir, nir_lower_gs_intrinsics,
             gs->streams > 1 ? nir_lower_gs_intrinsics_per_stream : 0);
    if (getenv("GEX_WGPU_GS_VARYING_LOG")) {
-      fprintf(stderr, "gex-gsvary: clip=%u cull=%u outputs:", 
+      log_dbg("gex-gsvary: clip=%u cull=%u outputs:", 
               nir->info.clip_distance_array_size,
               nir->info.cull_distance_array_size);
       for (unsigned i = 0; i < gs->outputs.count; ++i)
-         fprintf(stderr, " [%u]=loc%u", i, gs->outputs.location[i]);
-      fprintf(stderr, "\n");
+         log_dbg(" [%u]=loc%u", i, gs->outputs.location[i]);
+      log_dbg("\n");
       nir_foreach_variable_with_modes(var, nir, nir_var_shader_out)
-         fprintf(stderr, "gex-gsvary:   out '%s' loc=%u type=%s\n",
+         log_dbg("gex-gsvary:   out '%s' loc=%u type=%s\n",
                  var->name ? var->name : "(anon)", var->data.location,
                  glsl_get_type_name(var->type));
    }
@@ -36106,7 +35990,7 @@ gex_wgpu_assembled_vertex(enum mesa_prim mode, unsigned prim, unsigned vertex,
       }                                                                       \
       if (!told && free_slot < 8) {                                           \
          said[free_slot] = (why);                                             \
-         fprintf(stderr, "gex-wgpu: transform feedback records nothing for "  \
+         log_wrn("transform feedback records nothing for "  \
                  "this draw (%s)\n", (why));                                  \
       }                                                                       \
       return false;                                                           \
@@ -36161,8 +36045,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: capture declined (topology %u, %u vertices)\n",
+         log_wrn("capture declined (topology %u, %u vertices)\n",
                  info->mode, draw->count);
       }
       return false;
@@ -36283,7 +36166,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       if (!told)
          for (unsigned i = 0; i < 8; ++i)
             if (!said[i]) { said[i] = name;
-               fprintf(stderr, "gex-wgpu: transform feedback records nothing "
+               log_wrn("transform feedback records nothing "
                        "for this draw (no capture variant; first attribute "
                        "is %s)\n", name); break; }
       if (table_buffer)
@@ -36503,7 +36386,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: capture declined (vertex texture unit "
+            log_wrn("capture declined (vertex texture unit "
                     "%u has no view bound)\n", slot);
          }
          gex_wgpu_free_buffer(params_buffer);
@@ -36540,7 +36423,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: capture declined (vertex texture unit "
+            log_wrn("capture declined (vertex texture unit "
                     "%u has no %s)\n", slot,
                     texture_view ? "sampler state" : "view");
          }
@@ -36733,7 +36616,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
             &data_offset);
       }
       if (!packed || !header) {
-         fprintf(stderr, "gex-wgpu: vertex capture declined (no buffer for "
+         log_wrn("vertex capture declined (no buffer for "
                  "packed image %u)\n", slot);
          for (unsigned r = 0; r < capture_image_view_count; ++r)
             wgpuTextureViewRelease(capture_image_views[r]);
@@ -36985,8 +36868,7 @@ gex_wgpu_bind_storage_access(struct gex_wgpu_bindings *group, uint32_t binding,
       log = value && *value && *value != '0';
    }
    if (log)
-      fprintf(stderr,
-              "gex-wgpu: bind_storage binding=%u buffer=%p size=%llu ro=%d\n",
+      log_dbg("bind_storage binding=%u buffer=%p size=%llu ro=%d\n",
               binding, (void *)group->buffer[i],
               (unsigned long long)group->size[i], (int)read_only);
 }
@@ -37025,9 +36907,9 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
          (struct gex_wgpu_sampler_view *)views[slot];
       if (!view || group->count + 2 > GEX_WGPU_MAX_GROUP_BINDINGS) {
          if (GEX_GETENV_ONCE("GEX_WGPU_STAGE_TEXTURE_LOG"))
-            fprintf(stderr, "gex-wgpu: stage texture %u %s\n",
+            log_wrn("stage texture %u %s\n",
                     slot, view ? "has no room in the group"
-                               : "has no view bound");
+                       : "has no view bound");
          return false;
       }
       gex_wgpu_sampler_view_refresh(pipe, view);
@@ -37086,7 +36968,7 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
          : NULL;
       if (!group->sampler[at]) {
          if (GEX_GETENV_ONCE("GEX_WGPU_STAGE_TEXTURE_LOG"))
-            fprintf(stderr, "gex-wgpu: stage sampler %u has no state\n", slot);
+            log_wrn("stage sampler %u has no state\n", slot);
          return false;
       }
    }
@@ -37102,7 +36984,7 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
       const struct pipe_sampler_view *bufview = views[slot];
       if (group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
          if (GEX_GETENV_ONCE("GEX_WGPU_STAGE_TEXTURE_LOG"))
-            fprintf(stderr, "gex-wgpu: stage texture buffer %u has no room in "
+            log_wrn("stage texture buffer %u has no room in "
                     "the group\n", slot);
          return false;
       }
@@ -37180,7 +37062,7 @@ gex_wgpu_bind_stage_images(struct gex_wgpu_context *ctx,
       if (owned)
          views[(*view_count)++] = view;
       if (group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
-         fprintf(stderr, "gex-wgpu: %s declined (more bindings than one group "
+         log_wrn("%s declined (more bindings than one group "
                  "holds)\n", stage_name);
          return false;
       }
@@ -37243,7 +37125,7 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
                                              &header, &data_offset);
       }
       if (!buffer || !header) {
-         fprintf(stderr, "gex-wgpu: %s declined (no buffer for packed image "
+         log_wrn("%s declined (no buffer for packed image "
                  "%u)\n", stage_name, slot);
          return false;
       }
@@ -37253,7 +37135,7 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
          if (half == 0 && i != 0)
             continue;
          if (group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
-            fprintf(stderr, "gex-wgpu: %s declined (more bindings than one "
+            log_wrn("%s declined (more bindings than one "
                     "group holds)\n", stage_name);
             return false;
          }
@@ -37323,7 +37205,7 @@ gex_wgpu_bind_stage_ssbos(struct gex_wgpu_context *ctx,
          size = ctx->placeholder_storage ? ctx->placeholder_storage->width0 : 0;
       }
       if (!buffer || group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
-         fprintf(stderr, "gex-wgpu: %s declined (no room or no buffer for "
+         log_wrn("%s declined (no room or no buffer for "
                  "storage block %u)\n", stage_name, slots[i]);
          return false;
       }
@@ -37361,7 +37243,7 @@ gex_wgpu_bind_varying_ssbos(struct gex_wgpu_context *ctx,
                             struct gex_wgpu_bindings *group)
 {
    if (getenv("GEX_WGPU_SSBO_TRACE"))
-      fprintf(stderr, "gex-capssbo: %s count=%u readonly=0x%x\n", pass_name,
+      log_dbg("gex-capssbo: %s count=%u readonly=0x%x\n", pass_name,
               variant->ssbo_count, variant->ssbo_readonly_mask);
    {
       /* Names ONE site, so an A/B leaves the other five binding as they did.
@@ -37508,14 +37390,14 @@ gex_wgpu_group(WGPUDevice device, WGPUBindGroupLayout layout,
             const uint64_t b_end = group->offset[j] + group->size[j];
             if (group->offset[i] >= b_end || group->offset[j] >= a_end)
                continue;
-            fprintf(stderr, "gex-alias: internal pass buffer %p at bindings "
+            log_dbg("gex-alias: internal pass buffer %p at bindings "
                     "%u (%s) and %u (%s)\n", (void *)group->buffer[i],
                     group->binding[i],
                     (group->readonly_mask & (UINT64_C(1) << i)) ? "read-only"
-                                                       : "writable",
+                                               : "writable",
                     group->binding[j],
                     (group->readonly_mask & (UINT64_C(1) << j)) ? "read-only"
-                                                       : "writable");
+                                               : "writable");
          }
       }
    }
@@ -37564,19 +37446,19 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: dispatch declined (%u storage buffers, "
+            log_wrn("dispatch declined (%u storage buffers, "
                     "the device takes %u per stage)\n", wanted, have);
             for (int gi = 0; gi < 2; ++gi) {
                const struct gex_wgpu_bindings *g = gi ? g1 : g0;
                if (!g)
                   continue;
-               fprintf(stderr, "gex-wgpu:   group %d storage bindings:", gi);
+               log_dbg("  group %d storage bindings:", gi);
                for (unsigned i = 0; i < g->count; ++i)
                   if ((g->storage_mask & (UINT64_C(1) << i)) &&
                       !(g->texture_mask & (UINT64_C(1) << i)) &&
                       !(g->sampler_mask & (UINT64_C(1) << i)))
-                     fprintf(stderr, " %u", g->binding[i]);
-               fprintf(stderr, "\n");
+                     log_dbg(" %u", g->binding[i]);
+               log_dbg("\n");
             }
          }
          ctx->dispatch_declined = true;
@@ -37932,7 +37814,7 @@ gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
    ctx->depth_layer = saved_depth;
    gex_wgpu_update_ms_tile_x(ctx);
    if (getenv("GEX_WGPU_GS_LOG"))
-      fprintf(stderr, "gex-wgpu: gs routed %u triangles through %u layer(s) "
+      log_dbg("gs routed %u triangles through %u layer(s) "
               "of %u\n", kept / 3, passes, layer_count);
    FREE(indices); FREE(which); FREE(counts); FREE(starts); FREE(fill);
    return true;
@@ -38140,7 +38022,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
          ctx->scissor_set = true;
       }
       if (getenv("GEX_WGPU_VPROUTE_LOG"))
-         fprintf(stderr, "gex-vp: v=%u tris=%u vp_set=%d sc_set=%d "
+         log_dbg("gex-vp: v=%u tris=%u vp_set=%d sc_set=%d "
                  "sc=%u,%u..%u,%u\n", v, counts[v],
                  (ctx->viewport_slots_set >> v) & 1,
                  (ctx->scissor_slots_set >> v) & 1, ctx->scissor.minx,
@@ -38165,7 +38047,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
    }
    FREE(keys);
    if (getenv("GEX_WGPU_GS_LOG"))
-      fprintf(stderr, "gex-wgpu: gs routed %u triangles through %u "
+      log_dbg("gs routed %u triangles through %u "
               "(viewport, layer) group(s)%s\n", kept / 3, passes,
               route_layers ? "" : " [viewport only]");
    return true;
@@ -38265,7 +38147,7 @@ gex_wgpu_gather_module(struct gex_wgpu_context *ctx)
       gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false,
                            false, &error);
    if (!screen->gather_module)
-      fprintf(stderr, "gex-wgpu: gather shader failed to compile: %s\n",
+      log_err("gather shader failed to compile: %s\n",
               error ? error : "unknown");
    FREE(error);
    return screen->gather_module;
@@ -38332,7 +38214,7 @@ gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
    if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG")) {
       static unsigned told;
       if (told < 8) { ++told;
-         fprintf(stderr, "gex-wgpu: gather n=%u start=%u bias=%d user=%d "
+         log_dbg("gather n=%u start=%u bias=%d user=%d "
                  "[0]=%u [n-1]=%u\n", count, draw->start, draw->index_bias,
                  (int)info->has_user_indices, indices[0], indices[count - 1]); }
    }
@@ -38395,7 +38277,7 @@ gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
       if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG")) {
          static unsigned told;
          if (told < 6) { ++told;
-            fprintf(stderr, "gex-wgpu: gather buf%u stride=%u dwords=%u "
+            log_dbg("gather buf%u stride=%u dwords=%u "
                     "total=%u srcbase=%u count=%u ok=%d src=%u dst=%u\n",
                     buffer, stride, dwords, total,
                     params[GEX_WGPU_GATHER_PARAM_SRC_BASE], count, (int)ok,
@@ -38446,7 +38328,7 @@ gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
          if (ok)
             ctx->point_records_gathered = true;
          if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG"))
-            fprintf(stderr, "gex-wgpu: gather records stride=%u count=%u "
+            log_dbg("gather records stride=%u count=%u "
                     "ok=%d\n", stride, count, (int)ok);
       }
    }
@@ -38507,7 +38389,7 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                         \
-         fprintf(stderr, "gex-wgpu: gl_PrimitiveID declined (%s); it will "   \
+         log_wrn("gl_PrimitiveID declined (%s); it will "   \
                  "read 0 for this draw\n", why);                              \
       }                                                                       \
       return false;                                                           \
@@ -38664,15 +38546,15 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
    flat_draw.start = 0;
    flat_draw.count = out_nr;
    if (GEX_GETENV_ONCE("GEX_WGPU_PID_LOG")) {
-      fprintf(stderr, "gex-wgpu: primitive-id de-index mode=%u->%u count=%u"
+      log_dbg("primitive-id de-index mode=%u->%u count=%u"
               "->%u mask=0x%x isz=%u idx=", (unsigned)info->mode,
               (unsigned)out_prim, count, out_nr, ctx->point_gather_mask,
               out_index_size);
       for (unsigned i = 0; i < MIN2(out_nr, 12u); ++i)
-         fprintf(stderr, "%u ", out_index_size == 2
-                             ? (unsigned)((const uint16_t *)out)[i]
-                             : ((const uint32_t *)out)[i]);
-      fprintf(stderr, "\n");
+         log_dbg("%u ", out_index_size == 2
+                     ? (unsigned)((const uint16_t *)out)[i]
+                     : ((const uint32_t *)out)[i]);
+      log_dbg("\n");
    }
    /* Moved out of point_gather_mask before the nested draw, which clears
     * that one; see the field's note. */
@@ -38721,7 +38603,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
       }                                                                       \
       if (!told && free_slot < 6) {                                            \
          said[free_slot] = (why);                                              \
-         fprintf(stderr, "gex-wgpu: lines drawn one pixel wide (%s)\n",        \
+         log_wrn("lines drawn one pixel wide (%s)\n",        \
                  (why));                                                       \
       }                                                                       \
       return false;                                                            \
@@ -38762,7 +38644,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
    if (GEX_GETENV_ONCE("GEX_WGPU_LINE_LOG")) {
       static unsigned told;
       if (told < 8) { ++told;
-         fprintf(stderr, "gex-wgpu: line segments=%u records=%u fs=%p "
+         log_dbg("line segments=%u records=%u fs=%p "
                  "mask=0x%llx n=%u smooth=%d stipple=%d edge=%d perp=%d\n",
                  segments, segment_records, (void *)ctx->fs,
                  ctx->fs ? (unsigned long long)ctx->fs->varying_interp_mask : 0,
@@ -38933,12 +38815,12 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
                                                 0, 2 * record, PIPE_MAP_READ,
                                                 &transfer);
          if (v)
-            fprintf(stderr, "gex-wgpu: line captured A=%.3f,%.3f,%.3f,%.3f "
+            log_dbg("line captured A=%.3f,%.3f,%.3f,%.3f "
                     "B=%.3f,%.3f,%.3f,%.3f\n", v[0], v[1], v[2], v[3],
                     v[record / 4], v[record / 4 + 1], v[record / 4 + 2],
                     v[record / 4 + 3]);
          else
-            fprintf(stderr, "gex-wgpu: line capture unreadable\n");
+            log_dbg("line capture unreadable\n");
          if (transfer)
             pipe_buffer_unmap(&ctx->base, transfer);
       }
@@ -39292,7 +39174,7 @@ gex_wgpu_gs_scan_module(struct gex_wgpu_context *ctx)
    screen->gs_scan_module =
       gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false, false, &error);
    if (!screen->gs_scan_module)
-      fprintf(stderr, "gex-wgpu: geometry scan shader failed to compile: %s\n",
+      log_err("geometry scan shader failed to compile: %s\n",
               error ? error : "unknown");
    FREE(error);
    return screen->gs_scan_module;
@@ -39461,8 +39343,8 @@ gex_wgpu_gs_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    gs->xfb_module[stream] =
       gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false, false, &error);
    if (!gs->xfb_module[stream])
-      fprintf(stderr, "gex-wgpu: geometry capture shader for stream %u failed "
-                      "to compile: %s\n", stream, error ? error : "unknown");
+      log_err("geometry capture shader for stream %u failed "
+              "to compile: %s\n", stream, error ? error : "unknown");
    FREE(error);
    return gs->xfb_module[stream];
 }
@@ -39694,7 +39576,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                          \
-         fprintf(stderr, "gex-wgpu: geometry draw declined (%s)\n", why);      \
+         log_wrn("geometry draw declined (%s)\n", why);      \
       }                                                                       \
       pipe_resource_reference(&slot_table, NULL);                             \
       return false;                                                           \
@@ -39844,15 +39726,15 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       if (index_transfer)
          pipe_buffer_unmap(&ctx->base, index_transfer);
       if (getenv("GEX_WGPU_GS_ASSEMBLY")) {
-         fprintf(stderr, "gex-gs: mode=%u count=%u prims=%u per=%u\n",
+         log_dbg("gex-gs: mode=%u count=%u prims=%u per=%u\n",
                  (unsigned)info->mode, draw->count, prims_per_instance,
                  gs->verts_per_input_prim);
          for (unsigned p = 0; p < prims_per_instance; ++p) {
-            fprintf(stderr, "gex-gs:   prim %u:", p);
+            log_dbg("gex-gs:   prim %u:", p);
             for (unsigned v = 0; v < gs->verts_per_input_prim; ++v)
-               fprintf(stderr, " %u",
+               log_dbg(" %u",
                        table[p * gs->verts_per_input_prim + v]);
-            fprintf(stderr, "\n");
+            log_dbg("\n");
          }
       }
       slot_table = gex_wgpu_params_buffer(ctx, table, assembled);
@@ -40143,7 +40025,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
     * what localised a crash inside it to this draw rather than to the compute
     * passes above. */
    if (getenv("GEX_WGPU_GS_LOG"))
-      fprintf(stderr, "gex-wgpu: gs pass3 vs=%p records=%p "
+      log_dbg("gs pass3 vs=%p records=%p "
               "indices=%p count=%u mode=%u fs=%p\n", (void *)gs->passthrough,
               (void *)ctx->gs_vertices,
               (void *)ctx->gs_indices, index_count, (unsigned)raster.mode,
@@ -40162,17 +40044,17 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
          &ctx->base, ctx->gs_vertices, 0,
          gex_resource(ctx->gs_vertices)->allocation_size, PIPE_MAP_READ, &vt);
       if (idx && vp) {
-         fprintf(stderr, "gex-wgpu: gs capture stride=%u slots=%u\n", stride,
+         log_dbg("gs capture stride=%u slots=%u\n", stride,
                  gs->outputs.count);
          for (unsigned i = 0; i < show; ++i) {
             const unsigned v = idx[i];
-            fprintf(stderr, "gex-wgpu:   idx[%u]=%u", i, v);
+            log_dbg("  idx[%u]=%u", i, v);
             for (unsigned sl = 0; sl < gs->outputs.count && sl < 4; ++sl) {
                const float *f = vp + (v * stride + sl * 16) / 4;
-               fprintf(stderr, "  s%u=(%.2f %.2f %.2f %.2f)", sl,
+               log_dbg("  s%u=(%.2f %.2f %.2f %.2f)", sl,
                        f[0], f[1], f[2], f[3]);
             }
-            fprintf(stderr, "\n");
+            log_dbg("\n");
          }
       }
       if (it) pipe_buffer_unmap(&ctx->base, it);
@@ -40278,7 +40160,7 @@ gex_wgpu_expand_instance_divisors(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: instance divisor expansion of %llu "
+            log_wrn("instance divisor expansion of %llu "
                     "bytes declined\n", (unsigned long long)bytes);
          }
          continue;
@@ -40420,13 +40302,13 @@ gex_wgpu_tes_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: tessellation capture cannot place "
+               log_wrn("tessellation capture cannot place "
                        "output location %u (buffer %u offset %u); the "
                        "evaluation shader declares %u:", out->location,
                        out->buffer, out->offset, tes->outputs.count);
                for (unsigned k = 0; k < tes->outputs.count; ++k)
-                  fprintf(stderr, " %u", tes->outputs.location[k]);
-               fprintf(stderr, "\n");
+                  log_dbg(" %u", tes->outputs.location[k]);
+               log_dbg("\n");
             }
             continue;
          }
@@ -40478,8 +40360,8 @@ gex_wgpu_tes_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
    tes->xfb_module =
       gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false, false, &error);
    if (!tes->xfb_module)
-      fprintf(stderr, "gex-wgpu: tessellation capture shader failed to "
-                      "compile: %s\n", error ? error : "unknown");
+      log_err("tessellation capture shader failed to "
+              "compile: %s\n", error ? error : "unknown");
    FREE(error);
    return tes->xfb_module;
 }
@@ -40549,7 +40431,7 @@ gex_wgpu_tes_capture(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
 
    const unsigned recorded = MIN2(prims, writable);
    if (getenv("GEX_WGPU_TESS_LOG"))
-      fprintf(stderr, "gex-wgpu: tess capture prims=%u per_prim=%u "
+      log_dbg("tess capture prims=%u per_prim=%u "
               "writable=%u recorded=%u\n", prims, per_prim, writable,
               recorded);
    for (unsigned i = 0; i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
@@ -40586,7 +40468,7 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                         \
-         fprintf(stderr, "gex-wgpu: tessellated draw declined (%s)\n", why);  \
+         log_wrn("tessellated draw declined (%s)\n", why);  \
       }                                                                       \
       return false;                                                           \
    } while (0)
@@ -40602,7 +40484,7 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
     * that had simply never run. A declined draw and a wrong draw look the
     * same from the test's side; this line tells them apart. */
    if (getenv("GEX_WGPU_TESS_LOG"))
-      fprintf(stderr, "gex-wgpu: tess draw isz=%u inst=%u count=%u start=%u "
+      log_dbg("tess draw isz=%u inst=%u count=%u start=%u "
               "patch_vertices=%u\n", info->index_size, info->instance_count,
               draw->count, draw->start, ctx->patch_vertices);
    if (!verts_in || draw->count < verts_in)
@@ -40884,7 +40766,7 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: tessellated draw declined (could not "
+            log_wrn("tessellated draw declined (could not "
                     "build the control variant)\n");
          }
          ok = false;
@@ -41159,7 +41041,7 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
    const bool saved_rasterizing = ctx->tess_rasterizing;
    ctx->tess_rasterizing = true;
    if (getenv("GEX_WGPU_TESS_LOG"))
-      fprintf(stderr, "gex-wgpu: tess patches=%u verts_in=%u verts_out=%u "
+      log_dbg("tess patches=%u verts_in=%u verts_out=%u "
               "domain=%u spacing=%u ccw=%d points=%d -> %u vertices %u "
               "indices mode=%u\n", patches, verts_in, tcs->vertices_out,
               (unsigned)tes->domain, (unsigned)tes->spacing, (int)tes->ccw,
@@ -41211,7 +41093,7 @@ gex_wgpu_vs_base_module(struct gex_wgpu_context *ctx, struct gex_wgpu_shader *vs
                                                           false, &error) : NULL;
       if (!vs->module_y_flipped) {
          vs->module_y_flipped_failed = true;
-         fprintf(stderr, "gex-wgpu: the y-flipped vertex shader failed to compile: %s\n",
+         log_err("the y-flipped vertex shader failed to compile: %s\n",
                  error ? error : "out of memory");
       }
       FREE(error);
@@ -41306,8 +41188,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: vertex shader declined (no view for a "
-                            "sampled slot)\n");
+            log_wrn("vertex shader declined (no view for a "
+                    "sampled slot)\n");
          }
          return NULL;
       }
@@ -41347,7 +41229,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
       static unsigned told;
       if (told < 8) {
          ++told;
-         fprintf(stderr, "gex-interp: vs_mask=%llx fs_mask=%llx shared=%llx "
+         log_dbg("gex-interp: vs_mask=%llx fs_mask=%llx shared=%llx "
                  "orig_nir=%d vs_aux0=%u fs_aux0=%u\n",
                  (unsigned long long)vs->varying_interp_mask,
                  (unsigned long long)fs_mask, (unsigned long long)shared,
@@ -41565,7 +41447,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
           GEX_GETENV_ONCE("GEX_WGPU_POINT_NIR")) {
          static unsigned told;
          if (told < 6) { ++told;
-            fprintf(stderr, "==== gex wide-point VS variant %u\n", told);
+            log_dbg("==== gex wide-point VS variant %u\n", told);
             nir_print_shader(clone, stderr); }
       }
       if (fold_viewport) {
@@ -41649,7 +41531,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: vertex variant compile failed: %s\n",
+            log_err("vertex variant compile failed: %s\n",
                     error);
          }
       }
@@ -41666,9 +41548,9 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: could not build a vertex shader variant "
-                         "(interpolation, viewport, attribute unpack or "
-                         "integer sampling)\n");
+         log_wrn("could not build a vertex shader variant "
+                 "(interpolation, viewport, attribute unpack or "
+                 "integer sampling)\n");
       }
       if (!GEX_PLAIN())
          gex_wgpu_say_no_base_module(vs, "vertex", __LINE__);
@@ -42178,8 +42060,8 @@ gex_wgpu_cached_bind_group_layout(struct gex_wgpu_screen *screen,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: bind group layout cache full (%d); "
-                         "layouts are no longer reused\n",
+         log_wrn("bind group layout cache full (%d); "
+                 "layouts are no longer reused\n",
                  GEX_WGPU_BGL_CACHE_SLOTS);
       }
    }
@@ -42276,7 +42158,7 @@ gex_wgpu_report_timing(const struct gex_wgpu_screen *sc)
 static void
 gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
 {
-   fprintf(stderr, "gex-wgpu: the previous report took %.2f ms to write\n",
+   log_dbg("the previous report took %.2f ms to write\n",
            gex_wgpu_report_emit_nanos / 1e6);
 
          const int64_t wall = gex_wgpu_clock() - gex_wgpu_time_origin;
@@ -42290,8 +42172,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
          const double seconds = (wall - last_at) / 1e9;
          static uint64_t last_present_nanos;
          if (seconds > 0.0)
-            fprintf(stderr,
-                    "gex-wgpu: %.1f frames/s, %.0f draws/s, %.0f draws/frame"
+            log_dbg("%.1f frames/s, %.0f draws/s, %.0f draws/frame"
                     ", %.0f%% of wall in draw_vbo, %.0f%% in state calls"
                     ", %.0f%% in present\n",
                     (gex_wgpu_presents - last_presents) / seconds,
@@ -42311,8 +42192,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
          last_at = wall;
          last_draws = n;
          last_presents = gex_wgpu_presents;
-         fprintf(stderr,
-                 "gex-wgpu: %llu draws, %lld ms wall, %lld ms in draw_vbo "
+         log_dbg("%llu draws, %lld ms wall, %lld ms in draw_vbo "
                  "(%.0f us/draw: bounds %.0f, fs-module %.0f, layouts+bindgroups %.0f, "
                  "pipeline %.0f, views %.0f, encoder %.0f, bindgroups %.0f, begin %.0f, "
                  "setters %.0f, end %.0f, "
@@ -42345,8 +42225,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
 
          const uint64_t bg = sc->bg_cache_hits + sc->bg_cache_misses;
          const uint64_t pl = sc->pipeline_cache_hits + sc->pipeline_cache_misses;
-         fprintf(stderr,
-                 "gex-wgpu: cache hit rate -- bind groups %.1f%% (%llu), "
+         log_dbg("cache hit rate -- bind groups %.1f%% (%llu), "
                  "pipelines %.1f%% (%llu)\n",
                  bg ? 100.0 * sc->bg_cache_hits / bg : 0.0,
                  (unsigned long long)sc->bg_cache_misses,
@@ -42362,8 +42241,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             static uint64_t was_ver[2], was_rb[2], was_co[3];
             static unsigned long was_rn[5], was_not[GEX_WGPU_NORENAME_COUNT];
 #define GEX_NOT(why) ((gex_wgpu_norename[why] - was_not[why]) / f)
-            fprintf(stderr,
-                    "gex-wgpu: per frame (%.0f frames) -- made: render pipelines %.1f, "
+            log_dbg("per frame (%.0f frames) -- made: render pipelines %.1f, "
                     "compute pipelines %.1f, shader modules %.1f, bind groups %.1f, "
                     "bind group layouts %.1f, pipeline layouts %.1f, samplers %.1f, "
                     "buffers %.1f, textures %.1f, views %.1f, encoders %.1f, "
@@ -42431,8 +42309,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                   (int64_t)gex_wgpu_present_nanos,
                   gex_wgpu_time_bounds + gex_wgpu_time_fsmod};
 #define GEX_MS(i) ((now[i] - w[i]) / f / 1e6)
-               fprintf(stderr,
-                       "gex-wgpu: host ms per frame (%.0f frames) -- replay "
+               log_dbg("host ms per frame (%.0f frames) -- replay "
                        "%.2f; draw_vbo "
                        "%.2f (layouts+bind groups %.2f, pipeline %.2f, bind "
                        "group sets %.2f, pass begin %.2f, pass end %.2f, "
@@ -42472,8 +42349,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                   sink += os_time_get_nano();
                const double clock_us = (c1 - c0) / 65.0 / 1e3;
                const double os_clock_us = (gex_wgpu_clock() - c1) / 65.0 / 1e3;
-               fprintf(stderr,
-                       "gex-wgpu: setters per frame (%.0f frames) -- pipeline "
+               log_dbg("setters per frame (%.0f frames) -- pipeline "
                        "%.2f ms (%.1f sets), dynamic state %.2f ms (%.1f: "
                        "viewport, scissor, stencil reference, blend constant), "
                        "bind group sets %.2f ms (%.1f: constant buffers, "
@@ -42497,8 +42373,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                   /* The D3D front end's index scans, which give indexed
                    * draws their bounds for GEX_WGPU_RANGES. */
                   static uint64_t wib[3];
-                  fprintf(stderr,
-                          "gex-wgpu: index bounds per frame -- %.1f indexed draws, "
+                  log_dbg("index bounds per frame -- %.1f indexed draws, "
                           "%.0f indices scanned, %.1f us scanning (one scan in "
                           "16 timed, less the clock read)\n",
                           (dirk_index_bounds_calls - wib[0]) / f,
@@ -42516,8 +42391,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                      named += gex_wgpu_pass_ends[i] - wpe[i];
                   const uint64_t all = gex_wgpu_pass_ends[GEX_WGPU_PASS_END_COUNT] -
                                        wpe[GEX_WGPU_PASS_END_COUNT];
-                  fprintf(stderr,
-                          "gex-wgpu: passes per frame by what closed them -- staged write %.1f, "
+                  log_dbg("passes per frame by what closed them -- staged write %.1f, "
                           "clear %.1f, submit %.1f, other framebuffer %.1f, counting or "
                           "serial %.1f, else %.1f; staged writes by buffer size: to 64 KiB "
                           "%.1f, to 1 MiB %.1f, to 4 MiB %.1f, past %.1f; by binding: vertex "
@@ -42569,8 +42443,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             memcpy(was_not, gex_wgpu_norename, sizeof(was_not));
 #undef GEX_NOT
             static uint64_t was_pl[2], was_bg[2];
-            fprintf(stderr,
-                    "gex-wgpu: per frame -- pipeline cache %.1f hits, %.1f misses; "
+            log_dbg("per frame -- pipeline cache %.1f hits, %.1f misses; "
                     "bind group cache %.1f hits, %.1f misses\n",
                     (sc->pipeline_cache_hits - was_pl[0]) / f,
                     (sc->pipeline_cache_misses - was_pl[1]) / f,
@@ -42582,8 +42455,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             was_bg[1] = sc->bg_cache_misses;
             {
                static uint64_t wmw[6], wep[1];
-               fprintf(stderr,
-                       "gex-wgpu: bind group misses per frame by what the cache slot held -- "
+               log_dbg("bind group misses per frame by what the cache slot held -- "
                        "nothing %.1f, another layout %.1f; this layout with another buffer "
                        "%.1f, offset or size %.1f, view %.1f, sampler %.1f; "
                        "groups retired by a deleted view with its own texture %.1f\n",
@@ -42598,21 +42470,20 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             was = *m;
             was_presents = gex_wgpu_presents;
          }
-         fprintf(stderr,
-                 "gex-wgpu: %llu draws recorded, %llu handed to another path, "
+         log_dbg("%llu draws recorded, %llu handed to another path, "
                  "%llu dropped\n",
                  (unsigned long long)gex_wgpu_draws_recorded,
                  (unsigned long long)gex_wgpu_draws_handed_off,
                  (unsigned long long)gex_wgpu_draws_dropped);
-         fprintf(stderr, "gex-wgpu: %llu submits for %llu batched draws;"
-                         " broken by:",
+         log_dbg("%llu submits for %llu batched draws;"
+                 " broken by:",
                  (unsigned long long)gex_wgpu_batched_submits,
                  (unsigned long long)gex_wgpu_batched_draws);
          for (unsigned i = 0; i < GEX_WGPU_SUBMIT_CAUSES; ++i)
             if (gex_wgpu_submit_cause[i])
-               fprintf(stderr, " %s=%llu", gex_wgpu_submit_cause[i],
+               log_dbg(" %s=%llu", gex_wgpu_submit_cause[i],
                        (unsigned long long)gex_wgpu_submit_cause_count[i]);
-         fprintf(stderr, "\n");
+         log_dbg("\n");
          /* Beside the causes, because buffer_unmap is most of them and this
           * is what says whether they are addressable. Printed here rather
           * than only in the teardown report: an application measured by
@@ -42628,8 +42499,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                         sizeof(usage_line) - strlen(usage_line), "0x%x:%u ",
                         u, gex_wgpu_unmap_conflict_usage[u]);
             }
-            fprintf(stderr,
-                    "gex-wgpu: unmap-forced submits by map usage -- %s\n",
+            log_dbg("unmap-forced submits by map usage -- %s\n",
                     usage_line[0] ? usage_line : "none");
          }
       }
@@ -42813,7 +42683,7 @@ gex_wgpu_packed_image_bind(struct gex_wgpu_context *ctx, unsigned slot,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: more than %u packed shader images in one "
+         log_wrn("more than %u packed shader images in one "
                  "pass; the rest are not copied back\n",
                  (unsigned)ARRAY_SIZE(ctx->packed_copies));
       }
@@ -43321,13 +43191,13 @@ gex_wgpu_trace_buffer_aliasing(const char *where,
                    * shader's parameters, so any two on one buffer collided
                    * whatever GL had asked for. Without the numbers there is
                    * nothing in the message to check that against. */
-                  fprintf(stderr, "gex-wgpu: draw declined (%s binding %u "
+                  log_wrn("draw declined (%s binding %u "
                           "[%llu..%llu) and %s binding %u [%llu..%llu) are "
                           "both writable over one range of the same buffer)\n",
                           where, bindings[i].binding,
                           (unsigned long long)bindings[i].offset,
                           (unsigned long long)(bindings[i].offset +
-                                               bindings[i].size),
+                                       bindings[i].size),
                           seen->where, seen->binding,
                           (unsigned long long)seen->offset,
                           (unsigned long long)(seen->offset + seen->size));
@@ -43337,7 +43207,7 @@ gex_wgpu_trace_buffer_aliasing(const char *where,
          }
          if (!trace)
             continue;
-         fprintf(stderr, "gex-alias: buffer %p at %s binding %u (type %u, "
+         log_dbg("gex-alias: buffer %p at %s binding %u (type %u, "
                  "%llu+%llu) and %s binding %u (type %u, %llu+%llu)\n",
                  (void *)bindings[i].buffer, where, bindings[i].binding,
                  (unsigned)layout[i].buffer.type,
@@ -43559,7 +43429,7 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: image alias refused: %s is stored as %u "
+         log_wrn("image alias refused: %s is stored as %u "
                  "bytes per texel and its texture %s as %u\n",
                  util_format_short_name(iv->format), bytes,
                  util_format_short_name(resource->format),
@@ -43919,6 +43789,7 @@ gex_wgpu_last_diff(const uint8_t *a, const uint8_t *b, uint32_t from,
 /* Bytes this function hands queue.writeBuffer, reported every 2,000 calls that
  * found a write mapping: the per-submit cost the census line does not show. */
 static uint64_t gex_wgpu_persist_bytes, gex_wgpu_persist_calls;
+static unsigned gex_wgpu_persist_mapped;
 static uint64_t gex_wgpu_persist_compared, gex_wgpu_persist_skipped,
                 gex_wgpu_persist_deferred_runs, gex_wgpu_persist_gpu_scanned;
 
@@ -43978,26 +43849,9 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    /* Counted per submit: a deferred scan is not one. */
-   if (batch_only && ctx->persistent_count &&
-       ++gex_wgpu_persist_calls % 2000 == 0) {
-      fprintf(stderr, "gex-wgpu: persistent mappings sent %.2f MiB and "
-              "compared %.2f MiB a submit over the last 2000 submits (%u "
-              "mapped; %.1f a submit left for later as not read by the batch, "
-              "%.1f also written by the GPU and always compared, %.2f "
-              "deferred scans a submit, the last for %s; "
-              "GEX_WGPU_PERSIST_LAZY)\n",
-              gex_wgpu_persist_bytes / 2000.0 / 1048576.0,
-              gex_wgpu_persist_compared / 2000.0 / 1048576.0,
-              ctx->persistent_count, gex_wgpu_persist_skipped / 2000.0,
-              gex_wgpu_persist_gpu_scanned / 2000.0,
-              gex_wgpu_persist_deferred_runs / 2000.0,
-              gex_wgpu_persist_deferred_by ? gex_wgpu_persist_deferred_by
-                                           : "none");
-      gex_wgpu_persist_bytes = 0;
-      gex_wgpu_persist_compared = 0;
-      gex_wgpu_persist_skipped = 0;
-      gex_wgpu_persist_deferred_runs = 0;
-      gex_wgpu_persist_gpu_scanned = 0;
+   if (batch_only && ctx->persistent_count) {
+      ++gex_wgpu_persist_calls;
+      gex_wgpu_persist_mapped = ctx->persistent_count;
    }
    batch_only = batch_only && gex_wgpu_persist_lazy() &&
                 !ctx->batch_touched_overflowed;
@@ -44102,7 +43956,7 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
             if (!dirty && run != UINT32_MAX) {
                const uint32_t end = MIN2(at, size);
                if (gex_wgpu_persist_log())
-                  fprintf(stderr, "PERSIST upload res=%p [%u,%u) of %u\n",
+                  log_dbg("PERSIST upload res=%p [%u,%u) of %u\n",
                           (void *)&gex->base, run, end, size);
                wgpuQueueWriteBuffer(screen->queue, gex->buffer, run,
                                     gex->shadow + run, end - run);
@@ -44147,7 +44001,7 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
       first &= ~3u;
       last = MIN2(ALIGN_POT(last, 4), size);
       if (gex_wgpu_persist_log())
-         fprintf(stderr, "PERSIST upload res=%p [%u,%u) of %u\n",
+         log_dbg("PERSIST upload res=%p [%u,%u) of %u\n",
                  (void *)&gex->base, first, last, size);
       wgpuQueueWriteBuffer(screen->queue, gex->buffer, first,
                            gex->shadow + first, last - first);
@@ -44208,7 +44062,7 @@ gex_wgpu_refresh_persistent_maps(struct gex_wgpu_context *ctx,
       if (!size)
          continue;
       if (gex_wgpu_persist_log())
-         fprintf(stderr, "PERSIST refresh res=%p size=%u\n",
+         log_dbg("PERSIST refresh res=%p size=%u\n",
                  (void *)resource, size);
       if (!gex_wgpu_buffer_readback_locked(&ctx->base, gex, 0, size,
                                            gex->shadow))
@@ -44258,7 +44112,7 @@ gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: out of memory tracking persistent "
+            log_wrn("out of memory tracking persistent "
                     "buffer mappings at %u; the rest are not kept coherent\n",
                     ctx->persistent_count);
          }
@@ -44361,7 +44215,7 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
       return;
    }
    if (gex_wgpu_cmd_logging())
-      fprintf(stderr, "gex-cmd SUBMIT %s draws=%u\n", why ? why : "?", draws);
+      log_dbg("gex-cmd SUBMIT %s draws=%u\n", why ? why : "?", draws);
    /* Every uniform these draws read went on the queue above, before the
     * early return, which is what makes it true for a compute dispatch as
     * well as for this submit. */
@@ -44416,7 +44270,7 @@ gex_wgpu_add_dynamic_offset(struct gex_wgpu_dynamic_offsets *list,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: more than %u dynamic offsets in one bind "
+         log_wrn("more than %u dynamic offsets in one bind "
                  "group; this group will not match its layout\n",
                  (unsigned)ARRAY_SIZE(list->binding));
       }
@@ -45382,6 +45236,8 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
       cached_draw.count = hit->out_nr;
       cached_draw.index_bias = 0;
       ctx->provoking_rewritten = true;
+      ++gex_wgpu_provoking_draws;
+      ++gex_wgpu_provoking_hits;
       gex_wgpu_draw_vbo(pipe, &cached, drawid_offset, NULL, &cached_draw, 1);
       ctx->provoking_rewritten = false;
       return true;
@@ -45489,6 +45345,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    /* The recursion has to be stopped explicitly: the rewritten draw is still
     * flat-shaded, so the test that sent it here would send it here again. */
    ctx->provoking_rewritten = true;
+   ++gex_wgpu_provoking_draws;
    gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw, 1);
    ctx->provoking_rewritten = false;
 
@@ -45569,7 +45426,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
 #define GEX_CAPTURE_DECLINE(why)                                            \
    do {                                                                     \
       if (getenv("GEX_WGPU_UNFILLED_LOG"))                                  \
-         fprintf(stderr, "gex-wgpu: facing capture declined (%s)\n", (why)); \
+         log_wrn("facing capture declined (%s)\n", (why)); \
       return false;                                                         \
    } while (0)
 
@@ -45758,7 +45615,7 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    const struct gex_wgpu_shader *vs = ctx->vs;
    if (GEX_GETENV_ONCE("GEX_WGPU_CULL_TRACE"))
-      fprintf(stderr, "gex-cull: enter vs=%p cull=%u orig=%p mode=%u "
+      log_dbg("gex-cull: enter vs=%p cull=%u orig=%p mode=%u "
               "count=%u isz=%u inst=%u\n", (void *)vs,
               vs ? vs->cull_distances : 0u,
               vs ? (void *)vs->original_nir : NULL, (unsigned)info->mode,
@@ -45839,13 +45696,13 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
                                    &edge_offset, &clip_offset) ||
        clip_offset == ~0u) {
       if (GEX_GETENV_ONCE("GEX_WGPU_CULL_TRACE"))
-         fprintf(stderr, "gex-cull: capture failed (clip_offset=%u)\n",
+         log_dbg("gex-cull: capture failed (clip_offset=%u)\n",
                  clip_offset);
       FREE(source);
       return false;
    }
    if (GEX_GETENV_ONCE("GEX_WGPU_CULL_TRACE"))
-      fprintf(stderr, "gex-cull: captured record=%u clip_offset=%u clip=%u "
+      log_dbg("gex-cull: captured record=%u clip_offset=%u clip=%u "
               "cull=%u\n", record, clip_offset, clip, cull);
    const float *captured =
       pipe_buffer_map_range(pipe, ctx->facing_vs_out, 0,
@@ -45886,7 +45743,7 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
       if (GEX_GETENV_ONCE("GEX_WGPU_CULL_TRACE")) {
          static unsigned told;
          if (told < 6) { ++told;
-            fprintf(stderr, "gex-cull: prim %u culled=%d dists:", base / verts,
+            log_dbg("gex-cull: prim %u culled=%d dists:", base / verts,
                     (int)culled);
             for (unsigned c = 0; c < clip + cull; ++c) {
                const unsigned byte =
@@ -45894,9 +45751,9 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
                const unsigned vertex = source[base] - low;
                const float *at = (const float *)((const char *)captured +
                                  (size_t)vertex * record + byte);
-               fprintf(stderr, " %s%.3f", c < clip ? "c" : "k", *at);
+               log_dbg(" %s%.3f", c < clip ? "c" : "k", *at);
             }
-            fprintf(stderr, "\n"); }
+            log_dbg("\n"); }
       }
       if (culled)
          continue;
@@ -46267,7 +46124,7 @@ gex_wgpu_cull_polygons(struct pipe_context *pipe,
       if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG")) {
          static unsigned told;
          if (told < 8) { ++told;
-            fprintf(stderr, "gex-wgpu: facing p=%u area=%.4f usable=%d "
+            log_dbg("facing p=%u area=%.4f usable=%d "
                     "front=%d culled=%d cull_face=%u front_ccw=%d "
                     "flip=%d corner=%u,%u,%u\n", p, area, (int)usable,
                     (int)front, (int)culled, cull_face, (int)front_ccw,
@@ -46462,7 +46319,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
 #define GEX_FLAT_DECLINE(why)                                                 \
    do {                                                                       \
       if (getenv("GEX_WGPU_UNFILLED_LOG"))                                    \
-         fprintf(stderr, "gex-wgpu: flat unfilled replay declined (%s)\n",     \
+         log_wrn("flat unfilled replay declined (%s)\n",     \
                  (why));                                                      \
       return false;                                                           \
    } while (0)
@@ -46678,7 +46535,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    memset(&raster_draw, 0, sizeof(raster_draw));
    raster_draw.count = count;
    if (getenv("GEX_WGPU_UNFILLED_LOG"))
-      fprintf(stderr, "gex-wgpu: %s replay verts=%u record=%u mask=0x%x "
+      log_dbg("%s replay verts=%u record=%u mask=0x%x "
               "slots=%u\n", lerp ? "clipped outline" : "flat unfilled",
               count, record, flat_mask, varyings.count);
    gex_wgpu_draw_vbo(pipe, &raster, drawid_offset, NULL, &raster_draw, 1);
@@ -46732,7 +46589,7 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
       static bool said;                                                       \
       if (!said || GEX_GETENV_ONCE("GEX_WGPU_REPLAY_LOG")) {                           \
          said = true;                                                         \
-         fprintf(stderr, "gex-wgpu: atomic-result replay declined (%s)\n",    \
+         log_wrn("atomic-result replay declined (%s)\n",    \
                  (why));                                                      \
       }                                                                       \
       return false;                                                           \
@@ -46945,7 +46802,7 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
    memset(&raster_draw, 0, sizeof(raster_draw));
    raster_draw.count = count;
    if (GEX_GETENV_ONCE("GEX_WGPU_REPLAY_LOG"))
-      fprintf(stderr, "gex-wgpu: atomic-result replay verts=%u record=%u "
+      log_dbg("atomic-result replay verts=%u record=%u "
               "slots=%u mode=%u\n", count, record, varyings.count,
               (unsigned)info->mode);
    gex_wgpu_draw_vbo(pipe, &raster, drawid_offset, NULL, &raster_draw, 1);
@@ -47191,8 +47048,7 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: draw refused (draw_vbo re-entered %u deep) mode=%u "
+         log_wrn("draw refused (draw_vbo re-entered %u deep) mode=%u "
                  "isz=%u restart=%d draws=%u\n",
                  ctx->draw_depth, info ? info->mode : 0,
                  info ? info->index_size : 0,
@@ -47342,7 +47198,7 @@ gex_wgpu_note_draw_drop(int line, bool handed_off)
    static int on = -1;
    if (on < 0) on = GEX_GETENV_ONCE("GEX_WGPU_DRAW_DROP") ? 1 : 0;
    if (on)
-      fprintf(stderr, "gex-wgpu: draw %s at gex_wgpu_screen.c:%d\n",
+      log_dbg("draw %s at gex_wgpu_screen.c:%d\n",
               handed_off ? "handed off" : "dropped", line);
    /* Not reported unless asked for, and that was measured rather than
     * assumed. An always-on "a draw was dropped" line looked right -- a
@@ -47658,8 +47514,8 @@ gex_wgpu_repeat_emit(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
    static bool said;
    if (!said) {
       said = true;
-      fprintf(stderr, "gex-wgpu: multi-draw commands recorded as repeats of "
-                      "the first (GEX_WGPU_REPEAT)\n");
+      log_dbg("multi-draw commands recorded as repeats of "
+              "the first (GEX_WGPU_REPEAT)\n");
    }
 }
 
@@ -48074,22 +47930,67 @@ gex_wgpu_pipe_memo_find(struct gex_wgpu_context *ctx,
    return NULL;
 }
 
+/* What drawing cost since the last census, each over `frames`; topics with
+ * nothing to say are left out. */
 static void
-gex_wgpu_pipe_memo_report(void)
+gex_wgpu_draw_census(unsigned frames)
 {
-   const uint64_t n = gex_wgpu_pipe_memo_hits + gex_wgpu_pipe_memo_misses +
-                      gex_wgpu_pipe_memo_bypass;
-   if (n >= 65536 && (n & (n - 1)) == 0)
-      fprintf(stderr, "gex-wgpu: pipeline memo: %llu hits, %llu misses, %llu "
-              "bypassed; verify mismatches %llu (GEX_WGPU_PIPELINE_MEMO_VERIFY "
-              "must read 0); bind groups found at the previous draw's slot "
-              "%llu of %llu (GEX_WGPU_BG_LAST)\n",
-              (unsigned long long)gex_wgpu_pipe_memo_hits,
-              (unsigned long long)gex_wgpu_pipe_memo_misses,
-              (unsigned long long)gex_wgpu_pipe_memo_bypass,
-              (unsigned long long)gex_wgpu_pipe_memo_mismatch,
-              (unsigned long long)gex_wgpu_bg_last_hits,
-              (unsigned long long)gex_wgpu_bg_lookups);
+   const double f = frames;
+#define GEX_SINCE(name, counter)                                            \
+   static uint64_t was_##name;                                              \
+   const uint64_t name = (counter) - was_##name;                            \
+   was_##name += name
+
+   char line[1024];
+   int at = 0;
+   static uint64_t was_cause[GEX_WGPU_SUBMIT_CAUSES];
+   for (unsigned i = 0; i < GEX_WGPU_SUBMIT_CAUSES; ++i) {
+      const uint64_t count = gex_wgpu_submit_cause_count[i] - was_cause[i];
+      was_cause[i] += count;
+      if (count && at < (int)sizeof(line))
+         at += snprintf(line + at, sizeof(line) - at, "%s%s %.2f",
+                        at ? ", " : "", gex_wgpu_submit_cause[i], count / f);
+   }
+   if (at)
+      log_dbg("frame: batches submitted by %s\n", line);
+
+   GEX_SINCE(rewrites, gex_wgpu_provoking_draws);
+   GEX_SINCE(rewrite_hits, gex_wgpu_provoking_hits);
+   GEX_SINCE(uploads, gex_wgpu_index_uploads);
+   GEX_SINCE(upload_bytes, gex_wgpu_index_upload_bytes);
+   if (rewrites || uploads)
+      log_dbg("frame: %.1f draws with indices reordered for flat shading "
+              "(%.1f from the cache; GEX_WGPU_NO_PROVOKING=1 leaves them); "
+              "indices uploaded for %.1f draws, %.1f KiB\n",
+              rewrites / f, rewrite_hits / f, uploads / f,
+              upload_bytes / 1024.0 / f);
+
+   GEX_SINCE(scans, gex_wgpu_persist_calls);
+   GEX_SINCE(sent, gex_wgpu_persist_bytes);
+   GEX_SINCE(compared, gex_wgpu_persist_compared);
+   GEX_SINCE(skipped, gex_wgpu_persist_skipped);
+   GEX_SINCE(always, gex_wgpu_persist_gpu_scanned);
+   GEX_SINCE(deferred, gex_wgpu_persist_deferred_runs);
+   if (scans)
+      log_dbg("frame: persistent mappings (%u) scanned %.2f times, %.2f MiB "
+              "compared, %.2f MiB sent; %.1f not read by the batch and left, "
+              "%.1f written by the GPU too, %.2f deferred scans, the last for "
+              "%s (GEX_WGPU_PERSIST_LAZY)\n", gex_wgpu_persist_mapped,
+              scans / f, compared / 1048576.0 / f, sent / 1048576.0 / f,
+              skipped / f, always / f, deferred / f,
+              gex_wgpu_persist_deferred_by ? gex_wgpu_persist_deferred_by
+                                           : "none");
+
+   GEX_SINCE(hits, gex_wgpu_pipe_memo_hits);
+   GEX_SINCE(misses, gex_wgpu_pipe_memo_misses);
+   GEX_SINCE(bypassed, gex_wgpu_pipe_memo_bypass);
+   GEX_SINCE(last_hits, gex_wgpu_bg_last_hits);
+   GEX_SINCE(lookups, gex_wgpu_bg_lookups);
+   if (hits || misses || bypassed)
+      log_dbg("frame: pipeline memo %.1f hits, %.1f misses, %.1f bypassed; "
+              "bind groups at the previous draw's slot %.1f of %.1f\n",
+              hits / f, misses / f, bypassed / f, last_hits / f, lookups / f);
+#undef GEX_SINCE
 }
 
 /* GEX_WGPU_PIPELINE_MEMO_VERIFY: a hit whose answer differs from the full
@@ -48100,7 +48001,7 @@ gex_wgpu_pipe_memo_mismatch_note(const struct gex_wgpu_context *ctx,
                                  const char *what)
 {
    if (gex_wgpu_pipe_memo_mismatch++ < 8)
-      fprintf(stderr, "gex-wgpu: pipeline memo verify MISMATCH: %s (mode %u, "
+      log_err("pipeline memo verify MISMATCH: %s (mode %u, "
               "index %u, vs %p fs %p)\n", what, (unsigned)info->mode,
               (unsigned)info->index_size, (void *)ctx->vs, (void *)ctx->fs);
 }
@@ -48475,7 +48376,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                                 clip_edges.flat,
                                                 clip_edges.count) &&
                    GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-                  fprintf(stderr, "gex-wgpu: %u clipped outline vertices "
+                  log_wrn("%u clipped outline vertices "
                           "went undrawn\n", clip_edges.count);
             }
             free(clip_edges.a); free(clip_edges.b);
@@ -48510,7 +48411,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              * way, which is where GL_LINE_SMOOTH on an unfilled polygon gets
              * honoured. */
             if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-               fprintf(stderr, "gex-wgpu: unfilled filtered mode=%u count=%u "
+               log_dbg("unfilled filtered mode=%u count=%u "
                        "(from mode=%u fill=%u cull=%u edges=%d)\n",
                        culled_mode, culled_count, info->mode,
                        ctx->rasterizer->fill_mode, ctx->rasterizer->cull_face,
@@ -48536,7 +48437,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
       }
       if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-         fprintf(stderr, "gex-wgpu: unfilled mode=%u fill=%u cull=%u "
+         log_dbg("unfilled mode=%u fill=%u cull=%u "
                  "want_edges=%d filtered=%s count=%u\n", info->mode,
                  ctx->rasterizer->fill_mode, ctx->rasterizer->cull_face,
                  (int)want_edges,
@@ -48552,8 +48453,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr,
-                 "gex-wgpu: unfilled draw declined (topology %u mode %u); "
+         log_wrn("unfilled draw declined (topology %u mode %u); "
                  "drawn filled\n", info->mode, ctx->rasterizer->fill_mode);
       }
       /* Fall through and draw it filled rather than not at all. */
@@ -48570,7 +48470,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       static unsigned told;
       if (told < 8) {
          ++told;
-         fprintf(stderr, "gex-line: mode=%u width=%.2f smooth=%d stipple=%d "
+         log_dbg("gex-line: mode=%u width=%.2f smooth=%d stipple=%d "
                  "rewritten=%d draws=%u indirect=%d instances=%u failed=%d\n",
                  info->mode, ctx->rasterizer->line_width,
                  (int)ctx->rasterizer->line_smooth,
@@ -48673,7 +48573,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (GEX_GETENV_ONCE("GEX_WGPU_PRIM_LOG")) {
          static unsigned told;
          if (told < 6) { ++told;
-            fprintf(stderr, "gex-wgpu: primconvert mode=%u -> %u\n",
+            log_dbg("primconvert mode=%u -> %u\n",
                     info->mode, converted); }
       }
       if (!ctx->primconvert ||
@@ -48681,8 +48581,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: draw declined (topology %u converts to %u, "
+            log_wrn("draw declined (topology %u converts to %u, "
                     "which this driver does not have either)\n",
                     info->mode, converted);
          }
@@ -48955,8 +48854,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (!said) {
          if (told_count < ARRAY_SIZE(told))
             told[told_count++] = refusal;
-         fprintf(stderr,
-                 "gex-wgpu: draw refused (%s) mode=%u count=%u isz=%u "
+         log_wrn("draw refused (%s) mode=%u count=%u isz=%u "
                  "instances=%u colours=%u vs=%d fs=%d\n",
                  refusal, info ? info->mode : 0,
                  draws ? draws[0].count : 0, info ? info->index_size : 0,
@@ -48997,8 +48895,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: draw refused (vertex shader declares %u inputs "
+            log_wrn("draw refused (vertex shader declares %u inputs "
                     "at 0x%llx with no vertex elements bound)\n",
                     util_bitcount64(ctx->vs->vertex_locations),
                     (unsigned long long)ctx->vs->vertex_locations);
@@ -49023,11 +48920,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr,
-                       "gex-wgpu: vertex element %u reads its constant value "
+               log_dbg("vertex element %u reads its constant value "
                        "(buffer slot %u is %s)\n", i, slot,
                        slot >= ctx->vertex_buffer_count ? "past the bound count"
-                                                        : "not bound");
+                                                : "not bound");
             }
          }
       }
@@ -49097,8 +48993,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr,
-                       "gex-wgpu: draw declined (more than %u vertex buffers "
+               log_wrn("draw declined (more than %u vertex buffers "
                        "feed attributes; %u bound)\n",
                        (unsigned)GEX_WGPU_MAX_VERTEX_BUFFERS,
                        ctx->vertex_buffer_count);
@@ -49159,7 +49054,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: draw declined (this vertex shader uses "
+         log_wrn("draw declined (this vertex shader uses "
                  "the result of an image or buffer atomic, which the "
                  "rasterising copy cannot perform; its stores still run, but "
                  "it may only be drawn with GL_RASTERIZER_DISCARD)\n");
@@ -49447,7 +49342,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG")) {
          static unsigned told;
          if (told < 8) { ++told;
-            fprintf(stderr, "gex-wgpu: points count=%u size=%.2f pv=%d "
+            log_dbg("points count=%u size=%.2f pv=%d "
                     "psiz=%d vp=%.0fx%.0f reads_pc=%d sprite=0x%x "
                     "smooth=%d coord=%d why=%s\n",
                     draws[0].count, fixed_size,
@@ -49483,7 +49378,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          if (!told && free_slot < 8) {
             said[free_slot] = why;
-            fprintf(stderr, "gex-wgpu: points drawn one pixel wide (%s)\n",
+            log_wrn("points drawn one pixel wide (%s)\n",
                     why);
          }
       }
@@ -49516,6 +49411,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * array's draw as ranges that start past zero, and each read the
           * indices before its own and drew nothing.
           * dEQP-GLES3.functional.primitive_restart lost 288 cases to it. */
+         ++gex_wgpu_index_uploads;
+         gex_wgpu_index_upload_bytes +=
+            (uint64_t)draws[0].count * info->index_size;
          index_upload_offset += draws[0].start * info->index_size;
          uploaded_index_resource = ctx->uploaded_indices;
          index_resource = uploaded_index_resource;
@@ -49533,7 +49431,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: index range past the buffer: offset=%u "
+            log_wrn("index range past the buffer: offset=%u "
                     "start=%u count=%u size=%u width0=%u uploaded=%d mode=%u "
                     "whose=%s gs_rast=%d tess_rast=%d\n",
                     index_upload_offset, draws[0].start, draws[0].count,
@@ -49543,7 +49441,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                     (unsigned)info->mode,
                     index_resource == ctx->gs_indices ? "gs_indices"
                     : index_resource == ctx->tess_indices ? "tess_indices"
-                                                          : "application",
+                                                  : "application",
                     (int)ctx->gs_rasterizing, (int)ctx->tess_rasterizing);
          }
          /* Declined, not latched. This is a real defect wherever it happens
@@ -49646,8 +49544,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              * single triangle stretched across the frame. */
             static unsigned seen;
             if ((seen++ % 1000) == 0) {
-               fprintf(stderr,
-                       "gex-wgpu: vertex element reads past its buffer x%u "
+               log_dbg("vertex element reads past its buffer x%u "
                        "(element %u reads to %llu, "
                        "buffer slot %u is %u bytes) offset=%u src_offset=%u "
                        "stride=%u last=%llu size=%u divisor=%u bind=0x%x "
@@ -49745,8 +49642,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: clamping viewport depth %.3f..%.3f into "
+            log_dbg("clamping viewport depth %.3f..%.3f into "
                     "[0, 1]\n", min_depth, max_depth);
          }
          min_depth = CLAMP(min_depth, 0.0f, 1.0f);
@@ -49767,8 +49663,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: draw declined (viewport covers no pixels) "
+            log_dbg("draw declined (viewport covers no pixels) "
                     "%.1f,%.1f %.1fx%.1f fb=%ux%u\n", viewport_x, viewport_y,
                     viewport_width, viewport_height, ctx->fb_width,
                     ctx->fb_height);
@@ -49809,7 +49704,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          viewport_fold[4] = -1.0f;
          fold_viewport = true;
          if (GEX_GETENV_ONCE("GEX_WGPU_DEPTH_LOG"))
-            fprintf(stderr, "gex-depth: inverted range folded, viewport now "
+            log_dbg("gex-depth: inverted range folded, viewport now "
                     "%.3f..%.3f with clip z negated\n", min_depth, max_depth);
       }
    }
@@ -49978,7 +49873,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          ++gex_wgpu_pipe_memo_misses;
       else
          ++gex_wgpu_pipe_memo_bypass;
-      gex_wgpu_pipe_memo_report();
    }
    const bool memo_skip = memo_have && memo_mode == 1;
    const bool memo_check = memo_have && memo_mode == 2;
@@ -50234,8 +50128,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                fresh = false;
          }
          if (fresh) {
-            fprintf(stderr,
-                    "gex-wgpu: vs %p inputs 0x%llx supplied 0x%llx missing 0x%llx "
+            log_dbg("vs %p inputs 0x%llx supplied 0x%llx missing 0x%llx "
                     "(elements=%d slots=%u) vp=%.0f,%.0f %.0fx%.0f depth=%.2f..%.2f "
                     "flip=%d fold=%d scissor=%d %d,%d %dx%d fb=%ux%u "
                     "depthtest=%d func=%d write=%d cfmt=%d srgb=%d\n",
@@ -50270,8 +50163,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                const struct pipe_sampler_view *sv = ctx->sampler_views[t];
                if (!sv || !sv->texture)
                   continue;
-               fprintf(stderr,
-                       "gex-wgpu:   tex%u %s %ux%u levels=%u srgb=%d "
+               log_dbg("  tex%u %s %ux%u levels=%u srgb=%d "
                        "viewfmt=%s\n", t,
                        util_format_short_name(sv->texture->format),
                        sv->texture->width0, sv->texture->height0,
@@ -50288,7 +50180,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                const struct pipe_constant_buffer *pcb =
                   &ctx->constant_buffers[MESA_SHADER_FRAGMENT][cb];
                if (!pcb->buffer || !gex_resource(pcb->buffer)->shadow) {
-                  fprintf(stderr, "gex-wgpu:   fs cb%u unbound\n", cb);
+                  log_dbg("  fs cb%u unbound\n", cb);
                   continue;
                }
                const struct gex_wgpu_resource *r = gex_resource(pcb->buffer);
@@ -50300,7 +50192,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                   snprintf(row + strlen(row), sizeof(row) - strlen(row),
                            "%.3f ", x);
                }
-               fprintf(stderr, "gex-wgpu:   fs cb%u %uB: %s\n", cb,
+               log_dbg("  fs cb%u %uB: %s\n", cb,
                        pcb->buffer_size, row);
             }
             /* The raw first vertex, as bytes and as f32. `i_scale` decoded to
@@ -50324,8 +50216,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                   for (unsigned at = 0; at + 16 <= stride0; at += 16) {
                      float f[4];
                      memcpy(f, v0 + at, sizeof(f));
-                     fprintf(stderr,
-                             "gex-wgpu:   v0[%2u] %02x%02x%02x%02x %02x%02x%02x%02x "
+                     log_dbg("  v0[%2u] %02x%02x%02x%02x %02x%02x%02x%02x "
                              "%02x%02x%02x%02x %02x%02x%02x%02x = "
                              "%.3f %.3f %.3f %.3f\n", at,
                              v0[at+0], v0[at+1], v0[at+2], v0[at+3],
@@ -50359,15 +50250,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                   const uint64_t at = ctx->vertex_buffer_offsets[b] +
                      el->src_offset + (uint64_t)v * el->src_stride;
                   if (at + 8 > ctx->vertex_buffers[b]->width0) {
-                     fprintf(stderr, "gex-wgpu:   el%u v%u past end\n", e, v);
+                     log_dbg("  el%u v%u past end\n", e, v);
                      break;
                   }
                   const uint8_t *p8 =
                      gex_resource(ctx->vertex_buffers[b])->shadow + at;
                   uint16_t h[4];
                   memcpy(h, p8, sizeof(h));
-                  fprintf(stderr,
-                          "gex-wgpu:   el%u(half4) v%u raw %04x %04x %04x %04x"
+                  log_dbg("  el%u(half4) v%u raw %04x %04x %04x %04x"
                           " = %.4f %.4f %.4f %.4f\n", e, v,
                           h[0], h[1], h[2], h[3],
                           _mesa_half_to_float(h[0]), _mesa_half_to_float(h[1]),
@@ -50408,8 +50298,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                } else {
                   snprintf(val, sizeof(val), "(unbound)");
                }
-               fprintf(stderr,
-                       "gex-wgpu:   el%u -> @location(%d) buf%u off=%u "
+               log_dbg("  el%u -> @location(%d) buf%u off=%u "
                        "stride=%u fmt=%d div=%u dual=%d dbl=%u v0: %s\n",
                        e, loc, b, el->src_offset, el->src_stride,
                        (int)el->src_format, el->instance_divisor,
@@ -50428,7 +50317,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                const struct pipe_constant_buffer *pcb =
                   &ctx->constant_buffers[MESA_SHADER_VERTEX][cb];
                if (!pcb->buffer) {
-                  fprintf(stderr, "gex-wgpu:   vs cb%u unbound\n", cb);
+                  log_dbg("  vs cb%u unbound\n", cb);
                   continue;
                }
                const struct gex_wgpu_resource *r = gex_resource(pcb->buffer);
@@ -50449,7 +50338,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                   base -= ctx->constant_window;
                }
                if (!bytes) {
-                  fprintf(stderr, "gex-wgpu:   vs cb%u no shadow\n", cb);
+                  log_dbg("  vs cb%u no shadow\n", cb);
                   continue;
                }
 
@@ -50460,14 +50349,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                 * stopped at 256 showed four sane matrices while saying nothing
                 * about the one actually used. */
                const unsigned n = MIN2(pcb->buffer_size, 384u) / 4;
-               fprintf(stderr, "gex-wgpu:   vs cb%u %uB written=%llu\n", cb,
+               log_dbg("  vs cb%u %uB written=%llu\n", cb,
                        pcb->buffer_size, (unsigned long long)r->bytes_written);
                for (unsigned f = 0; f < n; f += 4) {
                   float x[4] = {0, 0, 0, 0};
                   for (unsigned c = 0; c < 4 && f + c < n; ++c)
                      memcpy(&x[c], bytes + base + (f + c) * 4, 4);
-                  fprintf(stderr,
-                          "gex-wgpu:     [%3u] %10.3f %10.3f %10.3f %10.3f\n",
+                  log_dbg("    [%3u] %10.3f %10.3f %10.3f %10.3f\n",
                           f * 4, x[0], x[1], x[2], x[3]);
                }
             }
@@ -50689,7 +50577,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       words[GEX_WGPU_DRAW_PARAM_BASE_INSTANCE] = ctx->draw_base_instance;
       words[GEX_WGPU_DRAW_PARAM_DRAW_ID] = drawid_offset;
       if (GEX_GETENV_ONCE("GEX_WGPU_DRAW_PARAMS_LOG"))
-         fprintf(stderr, "gex-wgpu: draw params base_vertex=%u "
+         log_dbg("draw params base_vertex=%u "
                  "base_instance=%u draw_id=%u first_vertex=%u "
                  "(index_size=%u bias=%d start=%u)\n",
                  words[GEX_WGPU_DRAW_PARAM_BASE_VERTEX],
@@ -50701,7 +50589,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          gex_wgpu_stage_ring_words(ctx, words, GEX_WGPU_DRAW_PARAM_WORDS);
       if (draw_params_offset == ~0u) {
          if (!ctx->failed)
-            fprintf(stderr, "gex-wgpu: could not stage the draw parameters\n");
+            log_wrn("could not stage the draw parameters\n");
          gex_fail(ctx);
          GEX_DRAW_DROP();
       }
@@ -50763,7 +50651,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       want_dynamic_uniform > dyn_screen->max_dynamic_uniform_buffers ||
       want_dynamic_storage > dyn_screen->max_dynamic_storage_buffers;
    if (static_constant_offsets && GEX_GETENV_ONCE("GEX_WGPU_LIMIT_TRACE"))
-      fprintf(stderr, "gex-wgpu: baking constant offsets: want %u dynamic "
+      log_dbg("baking constant offsets: want %u dynamic "
               "uniform (max %u), %u dynamic storage (max %u)\n",
               want_dynamic_uniform, dyn_screen->max_dynamic_uniform_buffers,
               want_dynamic_storage, dyn_screen->max_dynamic_storage_buffers);
@@ -50788,11 +50676,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: logic op declined (targets=%u "
+            log_wrn("logic op declined (targets=%u "
                     "format=%s); only a single 8-bit unorm colour target is "
                     "served\n", ctx->color_count,
                     one_target ? util_format_short_name(ctx->color_formats[0])
-                               : "none");
+                       : "none");
          }
          GEX_DRAW_DROP();
       }
@@ -50822,7 +50710,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       dst_views[rt] = logicop ? gex_wgpu_feedback_snapshot(ctx, ctx->colors[rt], ctx->color_levels[rt])
                               : gex_wgpu_fetch_snapshot(ctx, rt);
       if (!dst_views[rt]) {
-         fprintf(stderr, "gex-wgpu: framebuffer fetch snapshot failed for RT%u\n", rt);
+         log_wrn("framebuffer fetch snapshot failed for RT%u\n", rt);
          GEX_DRAW_DROP();
       }
    }
@@ -50834,8 +50722,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          missing_constant = true;
          if (!told_which) {
             told_which = true;
-            fprintf(stderr,
-                    "gex-wgpu: vertex UBO slot %u empty (shader declares %u "
+            log_dbg("vertex UBO slot %u empty (shader declares %u "
                     "block(s); size=%u user=%p)\n", slot, ctx->vs->ubo_count,
                     ctx->constant_buffers[MESA_SHADER_VERTEX][slot].buffer_size,
                     (void *)ctx->constant_buffers[MESA_SHADER_VERTEX][slot]
@@ -50860,8 +50747,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                            "%u(%uB) ", k,
                            ctx->constant_buffers[MESA_SHADER_FRAGMENT][k]
                               .buffer_size);
-            fprintf(stderr,
-                    "gex-wgpu: fragment UBO slot %u empty -- shader asks for "
+            log_dbg("fragment UBO slot %u empty -- shader asks for "
                     "[%s], bound are [%s]\n", slot, asks,
                     has[0] ? has : "none");
          }
@@ -50982,8 +50868,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr,
-                       "gex-wgpu: slot %u samples colour attachment %u at "
+               log_dbg("slot %u samples colour attachment %u at "
                        "level %u -- a GL feedback loop; sampling a snapshot "
                        "of it%s\n", slot, c, level,
                        snapshot ? "" : " FAILED");
@@ -51008,8 +50893,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          if (told < 4) {
             ++told;
             struct pipe_resource *t = ctx->sampler_views[slot]->texture;
-            fprintf(stderr,
-                    "gex-wgpu: slot %u samples a texture nothing ever wrote "
+            log_dbg("slot %u samples a texture nothing ever wrote "
                     "(%ux%ux%u target=%d format=%d levels=%u)\n",
                     slot, t->width0, t->height0, t->depth0, (int)t->target,
                     (int)t->format, t->last_level + 1);
@@ -51064,8 +50948,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                static bool said;
                if (!said) {
                   said = true;
-                  fprintf(stderr,
-                          "gex-wgpu: depth texture read as an ordinary one on "
+                  log_wrn("depth texture read as an ordinary one on "
                           "slot %u; filtering dropped to nearest\n", slot);
                }
             }
@@ -51178,17 +51061,16 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          /* Which two things disagreed, not just that they did: the slot
           * number alone leaves the next reader to guess whether the shader,
           * the view or the sampler is the odd one out. */
-         fprintf(stderr,
-                 "gex-wgpu: draw declined (%s) slot=%u shader_type=%d "
+         log_wrn("draw declined (%s) slot=%u shader_type=%d "
                  "view_format=%s(%d) compare=%d filter=%d/%d/%d\n",
                  missing_constant ? "a constant buffer is not bound"
-                                  : binding_why ? binding_why : "binding",
+                          : binding_why ? binding_why : "binding",
                  binding_slot,
                  ctx->fs ? gex_wgpu_shader_sample_type_for_slot(ctx->fs,
-                                                                binding_slot)
-                         : -1,
+                                                        binding_slot)
+                 : -1,
                  bad_view ? util_format_short_name(bad_view->format)
-                          : "none",
+                  : "none",
                  bad_view ? (int)bad_view->format : -1,
                  bad_sampler ? (int)bad_sampler->state.compare_mode : -1,
                  bad_sampler ? (int)bad_sampler->state.min_img_filter : -1,
@@ -51208,7 +51090,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                 * so. */
                const struct gex_wgpu_resource *vr =
                   (v && v->texture) ? gex_resource(v->texture) : NULL;
-               fprintf(stderr, "gex-wgpu:   declared slot %u type %d dim %d "
+               log_dbg("  declared slot %u type %d dim %d "
                        "bound_dim %d ms_tile %u samples %u target %d "
                        "bound %s\n", ctx->fs->texture_slots[i],
                        (int)ctx->fs->texture_sample_types[i],
@@ -51273,7 +51155,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: draw dropped (fragment slot %u cannot "
+            log_wrn("draw dropped (fragment slot %u cannot "
                     "share slot %u's sampler)\n", slot,
                     (unsigned)sampler_share[slot]);
          }
@@ -51404,7 +51286,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: vertex storage block %u is written; "
+            log_wrn("vertex storage block %u is written; "
                     "WGSL has no writable storage in the vertex stage\n",
                     ctx->vs->ssbo_slots[i]);
          }
@@ -51470,7 +51352,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: draw declined (vertex image %u is not "
+            log_wrn("draw declined (vertex image %u is not "
                     "read-only, which the vertex stage cannot have)\n",
                     ctx->vs->image_slots[i]);
          }
@@ -51748,7 +51630,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: draw declined (group %u wants %u "
+               log_wrn("draw declined (group %u wants %u "
                        "storage buffers, the device takes %u per stage)\n",
                        group, storage_buffers, screen->max_storage_buffers);
             }
@@ -51961,7 +51843,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: colour target %u could not get a "
+               log_wrn("colour target %u could not get a "
                        "%s scratch for its %s texture\n", i,
                        util_format_short_name(ctx->color_formats[i]),
                        util_format_short_name(ctx->colors[i]->format));
@@ -52041,8 +51923,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: no texture for fragment slot %u "
-                               "(dim=%d type=%d)\n", slot,
+               log_wrn("no texture for fragment slot %u "
+                       "(dim=%d type=%d)\n", slot,
                        (int)ctx->fs->texture_dimensions[i],
                        (int)ctx->fs->texture_sample_types[i]);
             }
@@ -52151,7 +52033,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        ++b)
                      if (ctx->shader_buffers[MESA_SHADER_VERTEX][b].buffer)
                         bound |= 1u << b;
-                  fprintf(stderr, "gex-wgpu: vertex storage block %u (of %u) "
+                  log_wrn("vertex storage block %u (of %u) "
                           "has no buffer bound; bound mask 0x%x\n", slot,
                           ctx->vs->ssbo_count, bound);
                }
@@ -52191,7 +52073,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: vertex texture buffer %u has no "
+               log_dbg("vertex texture buffer %u has no "
                        "buffer bound; reading zero\n", slot);
             }
             buftex_buffer = gex_wgpu_placeholder_storage(ctx, 0);
@@ -52237,7 +52119,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: draw declined (no buffer for packed "
+               log_wrn("draw declined (no buffer for packed "
                        "vertex image %u)\n", slot);
             }
             GEX_DRAW_DROP();
@@ -52267,7 +52149,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: draw declined (no view for vertex "
+               log_wrn("draw declined (no view for vertex "
                        "image %u)\n", ctx->vs->image_slots[i]);
             }
             GEX_DRAW_DROP();
@@ -52388,7 +52270,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        ++b)
                      if (ctx->shader_buffers[MESA_SHADER_FRAGMENT][b].buffer)
                         bound |= 1u << b;
-                  fprintf(stderr, "gex-wgpu: fragment storage block %u (of %u) "
+                  log_wrn("fragment storage block %u (of %u) "
                           "has no buffer bound; bound mask 0x%x\n", slot,
                           ctx->fs->ssbo_count, bound);
                }
@@ -52419,7 +52301,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: draw declined (fragment image units "
+               log_wrn("draw declined (fragment image units "
                        "%u and %u are both writable over one subresource of "
                        "the same texture, which WebGPU refuses)\n",
                        alias_a, alias_b);
@@ -52454,7 +52336,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                static bool said;
                if (!said) {
                   said = true;
-                  fprintf(stderr, "gex-wgpu: draw declined (no stand-in for "
+                  log_wrn("draw declined (no stand-in for "
                           "fragment image %u)\n", slot);
                }
                GEX_DRAW_DROP();
@@ -52463,7 +52345,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          if (iv->format != iv->resource->format &&
              GEX_GETENV_ONCE("GEX_WGPU_IMAGE_TRACE"))
-            fprintf(stderr, "gex-imgview: fragment slot=%u image=%s "
+            log_dbg("gex-imgview: fragment slot=%u image=%s "
                     "texture=%s stored=%s\n", slot,
                     util_format_short_name(iv->format),
                     util_format_short_name(iv->resource->format),
@@ -52484,7 +52366,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                static bool said;
                if (!said) {
                   said = true;
-                  fprintf(stderr, "gex-wgpu: draw declined (no alias for "
+                  log_wrn("draw declined (no alias for "
                           "fragment image %u at %s over %s)\n", slot,
                           util_format_short_name(iv->format),
                           util_format_short_name(iv->resource->format));
@@ -52529,7 +52411,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: draw declined (no image view for "
+               log_wrn("draw declined (no image view for "
                        "fragment slot %u: level %u layers %u..%u of a "
                        "%u-layer %s)\n", slot, iv->u.tex.level,
                        iv->u.tex.first_layer, iv->u.tex.last_layer,
@@ -52561,7 +52443,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: fragment texture buffer %u has no "
+               log_dbg("fragment texture buffer %u has no "
                        "buffer bound; reading zero\n", slot);
             }
             buftex_buffer = gex_wgpu_placeholder_storage(ctx, 0);
@@ -52610,7 +52492,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             static bool said;
             if (!said) {
                said = true;
-               fprintf(stderr, "gex-wgpu: draw declined (no buffer for packed "
+               log_wrn("draw declined (no buffer for packed "
                        "fragment image %u)\n", slot);
             }
             GEX_DRAW_DROP();
@@ -52724,8 +52606,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       (needs_vertex_texture && !bind_groups[3]);
    if (!pipeline || (!reuse && (missing_view || (ctx->depth && !depth_view))) ||
        !encoder || bind_failed) {
-      fprintf(stderr,
-              "gex-wgpu: draw objects pipeline=%s view=%s encoder=%s bind=%s\n",
+      log_dbg("draw objects pipeline=%s view=%s encoder=%s bind=%s\n",
               pipeline ? "ok" : "failed", !missing_view ? "ok" : "failed",
               encoder ? "ok" : "failed",
               !bind_failed ? "ok" : "failed");
@@ -52807,8 +52688,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr,
-                    "gex-wgpu: depth attached read-only (it is also sampled "
+            log_dbg("depth attached read-only (it is also sampled "
                     "by this draw)\n");
          }
       }
@@ -52912,21 +52792,19 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                              (uint32_t)(pass_desc.depthStencilAttachment ? 1u : 0u) *
                                 17u +
                              (uint32_t)(ctx->depth ? ctx->depth->format : 0)) {
-               fprintf(stderr,
-                       "gex-wgpu: beginRenderPass returned NULL: %zu colour "
+               log_err("beginRenderPass returned NULL: %zu colour "
                        "attachment%s, occlusion=%s, depth=%s",
                        (size_t)pass_desc.colorAttachmentCount,
                        pass_desc.colorAttachmentCount == 1 ? "" : "s",
                        pass_desc.occlusionQuerySet ? "yes" : "no",
                        pass_desc.depthStencilAttachment ? "yes" : "no");
                for (unsigned i = 0; i < pass_desc.colorAttachmentCount; ++i)
-                  fprintf(stderr, " [%u view=%s load=%u store=%u]", i,
+                  log_dbg(" [%u view=%s load=%u store=%u]", i,
                           pass_desc.colorAttachments[i].view ? "ok" : "NULL",
                           (unsigned)pass_desc.colorAttachments[i].loadOp,
                           (unsigned)pass_desc.colorAttachments[i].storeOp);
                if (pass_desc.depthStencilAttachment)
-                  fprintf(stderr,
-                          " depth[view=%s fmt=%s dload=%u dstore=%u dro=%d "
+                  log_dbg(" depth[view=%s fmt=%s dload=%u dstore=%u dro=%d "
                           "sload=%u sstore=%u sro=%d]",
                           pass_desc.depthStencilAttachment->view ? "ok" : "NULL",
                           ctx->depth
@@ -52937,7 +52815,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                           (unsigned)pass_desc.depthStencilAttachment->stencilLoadOp,
                           (unsigned)pass_desc.depthStencilAttachment->stencilStoreOp,
                           (int)pass_desc.depthStencilAttachment->stencilReadOnly);
-               fprintf(stderr, "\n");
+               log_dbg("\n");
             }
          }
          ++screen->pass_serial;
@@ -53372,15 +53250,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        (uint32_t)(ctx->color_count ? ctx->color_formats[0] : 0) *
                           7u +
                        (uint32_t)(ctx->depth ? ctx->depth->format : 0)) {
-         fprintf(stderr,
-                 "gex-wgpu: draw declined (no render pass, reuse=%d: %u "
+         log_wrn("draw declined (no render pass, reuse=%d: %u "
                  "colour target%s, first %s, depth %s, %u sample%s)\n",
                  (int)reuse,
                  ctx->color_count, ctx->color_count == 1 ? "" : "s",
                  ctx->color_count
                     ? util_format_short_name(ctx->color_formats[0]) : "none",
                  ctx->depth ? util_format_short_name(ctx->depth->format)
-                            : "none",
+                    : "none",
                  MAX2(1u, ctx->fb_samples),
                  MAX2(1u, ctx->fb_samples) == 1 ? "" : "s");
       }
@@ -55078,6 +54955,14 @@ gex_wgpu_screen_create(WGPUDevice device)
       return NULL;
    }
    screen->device = device;
+   {
+      WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+      char details[512];
+      wgpuDeviceGetAdapterInfo(device, &info);
+      wink_adapter_details(details, sizeof(details), &info);
+      wgpuAdapterInfoFreeMembers(info);
+      log_dbg("WebGPU device: %s\n", details);
+   }
    /* Says nothing when the vertex-format tables agree, which is the point:
       the last two times they drifted, the only symptom was a transform
       feedback that recorded nothing. */
@@ -55227,8 +55112,7 @@ gex_wgpu_screen_create(WGPUDevice device)
    /* The caps are sized from these, so a limit the device did not grant is a
     * GL feature the frontend will not enable. Report them rather than leaving
     * a capability shortfall to be inferred from a missing extension. */
-   fprintf(stderr,
-           "gex-wgpu: device limits%s uniform/stage %u storage/vertex %u "
+   log_dbg("device limits%s uniform/stage %u storage/vertex %u "
            "storage/stage %u tex2d %u tex3d %u layers %u\n",
            got_limits ? "" : " (query failed)",
            screen->max_uniform_buffers, screen->max_storage_buffers_vertex,
@@ -55250,8 +55134,7 @@ gex_wgpu_screen_create(WGPUDevice device)
     * it literally. An instrument that misnames a field and prints a sentinel
     * as a quantity is worse than no instrument. */
    const uint32_t storage_fragment = storage_buffers_fragment;
-   fprintf(stderr,
-           "gex-wgpu: compute limits invocations/workgroup %u "
+   log_dbg("compute limits invocations/workgroup %u "
            "workgroup %ux%ux%u grid %ux%ux%u storage/fragment %s%u\n",
            limits.maxComputeInvocationsPerWorkgroup,
            limits.maxComputeWorkgroupSizeX, limits.maxComputeWorkgroupSizeY,
@@ -55260,7 +55143,7 @@ gex_wgpu_screen_create(WGPUDevice device)
            limits.maxComputeWorkgroupsPerDimension,
            limits.maxComputeWorkgroupsPerDimension,
            storage_fragment == WGPU_LIMIT_U32_UNDEFINED ? "not reported, using "
-                                                        : "",
+                                                : "",
            storage_fragment == WGPU_LIMIT_U32_UNDEFINED
               ? screen->max_storage_buffers : storage_fragment);
    screen->depth32_stencil8 =
@@ -55284,7 +55167,7 @@ gex_wgpu_screen_create(WGPUDevice device)
       got_limits && limits.maxColorAttachmentBytesPerSample
          ? limits.maxColorAttachmentBytesPerSample : 32u;
    if (getenv("GEX_WGPU_LIMIT_TRACE"))
-      fprintf(stderr, "gex-limits: colour bytes/sample granted %u "
+      log_dbg("gex-limits: colour bytes/sample granted %u "
               "(storage textures/stage %u, sampled/stage %u), buffer offset "
               "alignment uniform %u storage %u\n",
               screen->max_colour_bytes_per_sample,
@@ -55340,7 +55223,7 @@ gex_wgpu_screen_create(WGPUDevice device)
          units = MIN2(units, (uint32_t)atoi(cap));
       screen->max_fs_samplers =
          CLAMP(units, GEX_WGPU_MAX_STAGE_SAMPLERS, GEX_WGPU_MAX_SAMPLERS);
-      fprintf(stderr, "gex-wgpu: fragment texture units %u (sampled textures "
+      log_dbg("fragment texture units %u (sampled textures "
               "%u, samplers %u)\n", screen->max_fs_samplers, granted,
               screen->max_samplers);
    }
@@ -55354,8 +55237,7 @@ gex_wgpu_screen_create(WGPUDevice device)
     * this feature the question can be answered properly instead. */
    screen->timestamp_query =
       wgpuDeviceHasFeature(device, WGPUFeatureName_TimestampQuery);
-   fprintf(stderr,
-           "gex-wgpu: optional features bc=%d astc=%d etc2=%d depth32s8=%d "
+   log_dbg("optional features bc=%d astc=%d etc2=%d depth32s8=%d "
            "depthclip=%d rg11b10=%d f32filter=%d f32blend=%d dualsrc=%d "
            "timestamp=%d\n",
            (int)screen->texture_compression_bc,

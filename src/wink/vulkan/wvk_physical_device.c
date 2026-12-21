@@ -1308,9 +1308,12 @@ wvk_enumerate_physical_devices(struct vk_instance *_instance)
    pdev->adapter = adapter;
    pdev->info = (WGPUAdapterInfo)WGPU_ADAPTER_INFO_INIT;
    wgpuAdapterGetInfo(adapter, &pdev->info);
+   char details[512];
+   wink_adapter_details(details, sizeof(details), &pdev->info);
+   log_dbg("WebGPU adapter: %s", details);
    pdev->limits = (WGPULimits)WGPU_LIMITS_INIT;
    if (wgpuAdapterGetLimits(adapter, &pdev->limits) != WGPUStatus_Success) {
-      mesa_logw("wvk: the adapter reports no limits");
+      mesa_logw("the adapter reports no limits");
       pdev->limits = (WGPULimits)WGPU_LIMITS_INIT;
    }
    /* Vulkan has no limit of colour attachments' bytes per sample, so as

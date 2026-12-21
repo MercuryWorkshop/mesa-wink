@@ -393,7 +393,7 @@ write_one(struct wvk_device *dev, struct wvk_descriptor_set *set, uint32_t bindi
       write_texel_buffer(dev, d, texel ? *texel : VK_NULL_HANDLE);
       break;
    default:
-      mesa_logw_once("wvk: %s descriptors are not supported yet",
+      mesa_logw_once("%s descriptors are not supported yet",
                      vk_DescriptorType_to_str(bl->type));
       break;
    }

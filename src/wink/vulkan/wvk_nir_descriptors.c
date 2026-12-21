@@ -1656,7 +1656,7 @@ lower_sampler_instr(nir_builder *b, nir_instr *instr, void *data)
       if (explicit && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
          /* A cube's faces are not fetched by hand: at level 0, which is
           * all a shadow cube map mostly has. */
-         mesa_logw_once("wvk: a shadow cube sampled with a bias, LOD or gradients is sampled at level 0");
+         mesa_logw_once("a shadow cube sampled with a bias, LOD or gradients is sampled at level 0");
          b->cursor = nir_before_instr(&tex->instr);
          const nir_tex_src_type gone[] = { nir_tex_src_bias, nir_tex_src_ddx, nir_tex_src_ddy, nir_tex_src_lod };
          for (unsigned i = 0; i < ARRAY_SIZE(gone); ++i) {

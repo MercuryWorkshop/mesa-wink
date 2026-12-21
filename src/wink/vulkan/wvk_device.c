@@ -27,7 +27,7 @@ on_uncaptured_error(WGPUDevice const *device, WGPUErrorType type, WGPUStringView
    (void)device; (void)userdata1; (void)userdata2;
    /* A WebGPU validation error is a driver bug: Vulkan's own validation
     * is the application's, and happens before anything reaches WebGPU. */
-   mesa_loge("wvk: WebGPU error (type %u): %.*s", (unsigned)type, wvk_sv_len(message), message.data);
+   mesa_loge("WebGPU error (type %u): %.*s", (unsigned)type, wvk_sv_len(message), message.data);
    if (getenv("WINK_VK_ABORT_ON_ERROR"))
       abort();
 }
@@ -38,7 +38,7 @@ static void
 on_dawn_log(WGPULoggingType type, WGPUStringView message, void *userdata1, void *userdata2)
 {
    (void)userdata1; (void)userdata2;
-   mesa_logi("wvk: Dawn (%u): %.*s", (unsigned)type, wvk_sv_len(message), message.data);
+   mesa_logi("Dawn (%u): %.*s", (unsigned)type, wvk_sv_len(message), message.data);
 }
 #endif
 

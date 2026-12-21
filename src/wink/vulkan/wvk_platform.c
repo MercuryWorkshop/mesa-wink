@@ -24,7 +24,7 @@ on_adapter(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView 
    (void)userdata2;
    r->adapter = status == WGPURequestAdapterStatus_Success ? adapter : NULL;
    if (!r->adapter)
-      mesa_logw("wvk: no WebGPU adapter: %.*s", wvk_sv_len(message), message.data);
+      mesa_logw("no WebGPU adapter: %.*s", wvk_sv_len(message), message.data);
    r->done = true;
    wvk_platform_signal();
 }
@@ -37,7 +37,7 @@ on_device(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView mess
    (void)userdata2;
    r->device = status == WGPURequestDeviceStatus_Success ? device : NULL;
    if (!r->device)
-      mesa_logw("wvk: no WebGPU device: %.*s", wvk_sv_len(message), message.data);
+      mesa_logw("no WebGPU device: %.*s", wvk_sv_len(message), message.data);
    r->done = true;
    wvk_platform_signal();
 }

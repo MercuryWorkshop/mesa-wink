@@ -22,6 +22,7 @@
  */
 
 #include <stdio.h>
+#include "util/log.h"
 #include "main/glthread_marshal.h"
 #include "dispatch.h"
 #include "main/bufferobj.h"
@@ -466,7 +467,7 @@ glthread_remote_upload(struct gl_context *ctx, GLuint target_or_name,
    static bool said;
    if (!said) {
       said = true;
-      fprintf(stderr, "glthread: big buffer uploads copied rather than waited "
+      mesa_log(MESA_LOG_DEBUG, "wink", "big buffer uploads copied rather than waited "
                       "for (MESA_GLTHREAD_REMOTE_COPY)\n");
    }
    _mesa_glthread_remote_uploads++;

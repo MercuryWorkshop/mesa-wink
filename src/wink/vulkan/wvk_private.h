@@ -25,7 +25,8 @@
 #include "vk_log.h"
 #include "vk_util.h"
 
-#include "util/log.h"
+#define WINK_LOG_TAG "wink-vk"
+#include "wink_log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 
@@ -65,6 +66,6 @@ wvk_sv_len(WGPUStringView sv)
    return sv.length == WGPU_STRLEN ? (int)strlen(sv.data) : (int)sv.length;
 }
 
-#define wvk_debug(...) mesa_logd("wvk: " __VA_ARGS__)
+#define wvk_debug(...) mesa_logd("" __VA_ARGS__)
 
 #endif

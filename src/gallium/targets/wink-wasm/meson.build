@@ -42,6 +42,7 @@ libwink_api = static_library(
     inc_gallium_aux,
     inc_gallium_drivers,
     include_directories('../../drivers/gex_wgpu'),
+    include_directories('../../../wink/compiler'),
     gex_emdawn_include,
   ],
   dependencies : [idep_mesautil, idep_nir, idep_libglsl, idep_xmlconfig, dep_thread],

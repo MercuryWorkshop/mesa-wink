@@ -28,6 +28,7 @@
  */
 
 #include <stdio.h>
+#include "util/log.h"
 #include "c99_alloca.h"
 
 #include "api_exec_decl.h"
@@ -452,7 +453,7 @@ draw_arrays_remote_copy(struct gl_context *ctx, GLuint drawid, GLenum mode,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "glthread: client-array draws copied rather than "
+         mesa_log(MESA_LOG_DEBUG, "wink", "client-array draws copied rather than "
                          "waited for (MESA_GLTHREAD_REMOTE_COPY)\n");
       }
    }

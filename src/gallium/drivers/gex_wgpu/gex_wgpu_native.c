@@ -20,6 +20,8 @@
 #include <stdint.h>
 
 #include "gex_wgpu_public.h"
+#define WINK_LOG_TAG "wink-gl"
+#include "wink_log.h"
 
 /* sw_winsys.h uses bool and pipe types without including anything. */
 #include "pipe/p_state.h"
@@ -95,7 +97,7 @@ on_adapter(WGPURequestAdapterStatus status, WGPUAdapter adapter,
    out->adapter = status == WGPURequestAdapterStatus_Success ? adapter : NULL;
    out->done = true;
    if (!out->adapter)
-      fprintf(stderr, "gex-wgpu: no adapter: %.*s\n",
+      log_err("no adapter: %.*s\n",
               (int)(message.length == WGPU_STRLEN ? 0 : message.length),
               message.data ? message.data : "");
 }
@@ -109,7 +111,7 @@ on_device(WGPURequestDeviceStatus status, WGPUDevice device,
    out->device = status == WGPURequestDeviceStatus_Success ? device : NULL;
    out->done = true;
    if (!out->device)
-      fprintf(stderr, "gex-wgpu: no device: %.*s\n",
+      log_err("no device: %.*s\n",
               (int)(message.length == WGPU_STRLEN ? 0 : message.length),
               message.data ? message.data : "");
 }
@@ -122,7 +124,7 @@ on_uncaptured_error(WGPUDevice const *device, WGPUErrorType type,
    /* The browser prints these to the console and the page's error capture
     * turns them into a failed run. On a desktop nothing else is listening, so
     * this is the only place a validation error is ever seen. */
-   fprintf(stderr, "gex-wgpu: WebGPU error (type %u): %.*s\n", (unsigned)type,
+   log_err("WebGPU error (type %u): %.*s\n", (unsigned)type,
            (int)(message.length == WGPU_STRLEN ? 0 : message.length),
            message.data ? message.data : "");
 }
@@ -188,7 +190,7 @@ create_device(void)
    WGPUInstance instance = wgpuCreateInstance(&instance_desc);
    native_instance = instance;
    if (!instance) {
-      fprintf(stderr, "gex-wgpu: wgpuCreateInstance failed\n");
+      log_err("wgpuCreateInstance failed\n");
       return NULL;
    }
 
@@ -271,7 +273,7 @@ create_device(void)
    size_t granted_count = 0;
    if (getenv("GEX_WGPU_FEATURE_TRACE"))
       for (size_t i = 0; i < sizeof(optional) / sizeof(optional[0]); ++i)
-         fprintf(stderr, "gex-feature: %u %s\n", (unsigned)optional[i],
+         log_dbg("gex-feature: %u %s\n", (unsigned)optional[i],
                  wgpuAdapterHasFeature(adapter_result.adapter, optional[i])
                     ? "yes" : "NO");
    for (size_t i = 0; i < sizeof(optional) / sizeof(optional[0]); ++i)
@@ -483,11 +485,11 @@ create_device(void)
             ++cap;
       }
       if (getenv("GEX_WGPU_LIMIT_TRACE"))
-         fprintf(stderr, "gex-limits: adapter vertex attributes %u "
+         log_dbg("gex-limits: adapter vertex attributes %u "
                  "(asked %u)\n", adapter_limits.maxVertexAttributes,
                  limits.maxVertexAttributes);
       if (getenv("GEX_WGPU_LIMIT_TRACE"))
-         fprintf(stderr, "gex-limits: adapter colour bytes/sample %u "
+         log_dbg("gex-limits: adapter colour bytes/sample %u "
                  "(asked %u), storage textures/stage %u, storage "
                  "buffers/stage %u (asked %u) vertex %u fragment %u\n",
                  adapter_limits.maxColorAttachmentBytesPerSample,
@@ -498,16 +500,15 @@ create_device(void)
                  GEX_ADAPTER_STAGE.maxStorageBuffersInVertexStage,
                  GEX_ADAPTER_STAGE.maxStorageBuffersInFragmentStage);
       if (getenv("GEX_WGPU_LIMIT_TRACE"))
-         fprintf(stderr, "gex-limits: adapter buffer offset alignment "
+         log_dbg("gex-limits: adapter buffer offset alignment "
                  "uniform %u storage %u (lower is better; the default is "
                  "256 and asking is what gets it)\n",
                  adapter_limits.minUniformBufferOffsetAlignment,
                  adapter_limits.minStorageBufferOffsetAlignment);
-      fprintf(stderr, "gex-wgpu: adapter inter-stage variables %u (asking "
+      log_dbg("adapter inter-stage variables %u (asking "
               "for %u)\n", adapter_limits.maxInterStageShaderVariables,
               limits.maxInterStageShaderVariables);
-      fprintf(stderr,
-              "gex-wgpu: adapter compute limits invocations/workgroup %u "
+      log_dbg("adapter compute limits invocations/workgroup %u "
               "workgroup %ux%ux%u shared %uB (asking for %u)\n",
               adapter_limits.maxComputeInvocationsPerWorkgroup,
               adapter_limits.maxComputeWorkgroupSizeX,
@@ -524,7 +525,7 @@ create_device(void)
    if (have_limits)
       device_desc.requiredLimits = &limits;
    device_desc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
-   fprintf(stderr, "gex-wgpu: requesting %zu of %zu optional features\n",
+   log_dbg("requesting %zu of %zu optional features\n",
            granted_count, sizeof(optional) / sizeof(optional[0]));
    WGPURequestDeviceCallbackInfo device_cb =
       WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
@@ -618,8 +619,7 @@ gex_wgpu_sw_flush_frontbuffer(struct pipe_screen *screen,
       extern bool gex_wgpu_present_logging(void);
       static unsigned dropped;
       if (gex_wgpu_present_logging() && dropped++ < 8)
-         fprintf(stderr,
-                 "gex-wgpu: present dropped (%s) screen=%p resource=%p\n",
+         log_wrn("present dropped (%s) screen=%p resource=%p\n",
                  !state ? "no state for this screen"
                     : !state->winsys ? "no winsys"
                     : !resource ? "no resource" : "no current context",
@@ -702,8 +702,7 @@ gex_wgpu_sw_flush_frontbuffer(struct pipe_screen *screen,
             gex_wgpu_report_draw_targets();
          }
          if (report)
-            fprintf(stderr,
-                    "gex-wgpu: present %llu %ux%u fmt=%d stride=%u "
+            log_dbg("present %llu %ux%u fmt=%d stride=%u "
                     "mean=%.1f nonzero=%.1f%%\n",
                     (unsigned long long)seen, resource->width0,
                     resource->height0, (int)resource->format,
@@ -712,7 +711,7 @@ gex_wgpu_sw_flush_frontbuffer(struct pipe_screen *screen,
             extern const char *gex_wgpu_presented_trace_take(void);
             const char *trace = gex_wgpu_presented_trace_take();
             if (report)
-               fprintf(stderr, "gex-wgpu: on the window this frame: %s\n",
+               log_dbg("on the window this frame: %s\n",
                        trace[0] ? trace : "nothing");
          }
          if (prefix && report && bpp == 4) {
@@ -815,8 +814,8 @@ gex_wgpu_sw_screen_create(struct sw_winsys *winsys)
 {
    WGPUDevice device = create_device();
    if (!device) {
-      fprintf(stderr, "gex-wgpu: no native WebGPU device; not creating a "
-                      "screen\n");
+      log_err("no native WebGPU device; not creating a "
+              "screen\n");
       return NULL;
    }
    struct pipe_screen *screen = gex_wgpu_screen_create(device);
@@ -833,8 +832,8 @@ gex_wgpu_sw_screen_create(struct sw_winsys *winsys)
       /* Eight display connections is already more than any toolkit seen
        * here opens; a ninth would present through a stale drawable, so say
        * so rather than do that. */
-      fprintf(stderr, "gex-wgpu: more than %u screens; not presenting for "
-                      "this one\n", (unsigned)GEX_WGPU_SW_SCREENS);
+      log_wrn("more than %u screens; not presenting for "
+              "this one\n", (unsigned)GEX_WGPU_SW_SCREENS);
       FREE(state);
       return screen;
    }
@@ -842,6 +841,6 @@ gex_wgpu_sw_screen_create(struct sw_winsys *winsys)
    sw_screens[slot].state = state;
    screen->flush_frontbuffer = gex_wgpu_sw_flush_frontbuffer;
    screen->destroy = gex_wgpu_sw_destroy;
-   fprintf(stderr, "gex-wgpu: native screen on Dawn\n");
+   log_dbg("native screen on Dawn\n");
    return screen;
 }

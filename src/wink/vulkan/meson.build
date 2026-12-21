@@ -14,7 +14,7 @@ wvk_is_wasm = host_machine.system() == 'emscripten'
 
 # The window systems a native build presents to: Metal on macOS, where
 # Dawn always has it; elsewhere Mesa's own -Dplatforms.
-wvk_c_args = []
+wvk_c_args = ['-DMESA_LOG_TAG="wink-vk"']
 wvk_wsi_deps = []
 if host_machine.system() == 'darwin'
   wvk_c_args += '-DVK_USE_PLATFORM_METAL_EXT'

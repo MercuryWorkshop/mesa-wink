@@ -7,6 +7,7 @@
  */
 #include "gex_wgpu_nir.h"
 #include "gex_wgpu_tint.h"
+#include "wink_log.h"
 
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
@@ -475,8 +476,8 @@ gex_wgpu_narrow_barrier_instr(nir_builder *b, nir_intrinsic_instr *intr,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: a memoryBarrier outside a compute shader "
-                         "is dropped; WGSL has no barrier in that stage\n");
+         log_wrn("a memoryBarrier outside a compute shader "
+                 "is dropped; WGSL has no barrier in that stage\n");
       }
       nir_instr_remove(&intr->instr);
       return true;
@@ -492,10 +493,10 @@ gex_wgpu_narrow_barrier_instr(nir_builder *b, nir_intrinsic_instr *intr,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: a memoryBarrier inside control flow "
-                            "is dropped; WGSL has no standalone memory "
-                            "barrier and a control barrier would need "
-                            "uniform control flow\n");
+            log_wrn("a memoryBarrier inside control flow "
+                    "is dropped; WGSL has no standalone memory "
+                    "barrier and a control barrier would need "
+                    "uniform control flow\n");
          }
          nir_instr_remove(&intr->instr);
          return true;
@@ -587,7 +588,7 @@ gex_wgpu_tex_log(nir_shader *nir, const char *where)
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *t = nir_instr_as_tex(instr);
-            fprintf(stderr, "gex-wgpu: tex[%s] op=%d dim=%d array=%d "
+            log_dbg("tex[%s] op=%d dim=%d array=%d "
                     "shadow=%d new=%d comps=%u want=%u\n", where, (int)t->op,
                     (int)t->sampler_dim, (int)t->is_array, (int)t->is_shadow,
                     (int)t->is_new_style_shadow, t->def.num_components,
@@ -1558,7 +1559,7 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
    if (getenv("GEX_WGPU_IMAGE_TRACE")) {
       nir_foreach_variable_with_modes(var, nir, nir_var_image) {
          const struct glsl_type *t = glsl_without_array(var->type);
-         fprintf(stderr, "gex-imgvar: stage=%u '%s' fmt=%s dim=%u array=%d "
+         log_dbg("gex-imgvar: stage=%u '%s' fmt=%s dim=%u array=%d "
                  "ms=%d access=%s%s\n", (unsigned)nir->info.stage,
                  var->name ? var->name : "(anon)",
                  util_format_short_name(var->data.image.format),
@@ -1660,7 +1661,7 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
       if (getenv("GEX_WGPU_INT64_LOG")) {
          nir_foreach_variable_in_shader(var, nir)
             if (glsl_type_contains_64bit(var->type))
-               fprintf(stderr, "gex-int64: variable '%s' mode=0x%x type=%s\n",
+               log_dbg("gex-int64: variable '%s' mode=0x%x type=%s\n",
                        var->name ? var->name : "(anon)",
                        (unsigned)var->data.mode, glsl_get_type_name(var->type));
          nir_foreach_function_impl(impl, nir) {
@@ -1669,12 +1670,12 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
                   if (instr->type == nir_instr_type_alu) {
                      nir_alu_instr *x = nir_instr_as_alu(instr);
                      if (x->def.bit_size == 64)
-                        fprintf(stderr, "gex-int64: alu %s def64\n",
+                        log_dbg("gex-int64: alu %s def64\n",
                                 nir_op_infos[x->op].name);
                      for (unsigned i = 0;
                           i < nir_op_infos[x->op].num_inputs; ++i)
                         if (x->src[i].src.ssa->bit_size == 64)
-                           fprintf(stderr, "gex-int64: alu %s src%u 64\n",
+                           log_dbg("gex-int64: alu %s src%u 64\n",
                                    nir_op_infos[x->op].name, i);
                   } else if (instr->type == nir_instr_type_intrinsic) {
                      nir_intrinsic_instr *x = nir_instr_as_intrinsic(instr);
@@ -1682,28 +1683,28 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
                         nir_intrinsic_infos[x->intrinsic].name;
                      if (nir_intrinsic_infos[x->intrinsic].has_dest &&
                          x->def.bit_size == 64)
-                        fprintf(stderr, "gex-int64: intr %s def64\n", nm);
+                        log_dbg("gex-int64: intr %s def64\n", nm);
                      for (unsigned i = 0;
                           i < nir_intrinsic_infos[x->intrinsic].num_srcs; ++i)
                         if (x->src[i].ssa->bit_size == 64)
-                           fprintf(stderr, "gex-int64: intr %s src%u 64\n",
+                           log_dbg("gex-int64: intr %s src%u 64\n",
                                    nm, i);
                      if (x->intrinsic == nir_intrinsic_decl_reg &&
                          nir_intrinsic_bit_size(x) == 64)
-                        fprintf(stderr, "gex-int64: decl_reg 64\n");
+                        log_dbg("gex-int64: decl_reg 64\n");
                   } else if (instr->type == nir_instr_type_load_const) {
                      if (nir_instr_as_load_const(instr)->def.bit_size == 64)
-                        fprintf(stderr, "gex-int64: load_const 64\n");
+                        log_dbg("gex-int64: load_const 64\n");
                   } else if (instr->type == nir_instr_type_phi) {
                      if (nir_instr_as_phi(instr)->def.bit_size == 64)
-                        fprintf(stderr, "gex-int64: phi 64\n");
+                        log_dbg("gex-int64: phi 64\n");
                   } else if (instr->type == nir_instr_type_undef) {
                      if (nir_instr_as_undef(instr)->def.bit_size == 64)
-                        fprintf(stderr, "gex-int64: undef 64\n");
+                        log_dbg("gex-int64: undef 64\n");
                   }
                }
          }
-         fprintf(stderr, "gex-int64: end of stage %u\n",
+         log_dbg("gex-int64: end of stage %u\n",
                  (unsigned)nir->info.stage);
       }
    }

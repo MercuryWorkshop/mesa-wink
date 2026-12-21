@@ -409,7 +409,8 @@ void _mesa_glthread_call_async(struct gl_context *ctx,
  * call, by the GL function that made it ("12 GetIntegerv, 3 ReadPixels"), and
  * the client-array draws copied rather than waited for; then starts again.
  * The application thread's own census: call it there. */
-void _mesa_glthread_remote_census(char *out, size_t len, uint64_t *waits,
+void _mesa_glthread_remote_census(char *out, size_t len, unsigned frames,
+                                  uint64_t *waits,
                                   uint64_t *copies);
 
 /* WINK_ASYNC_FENCE (glthread.c): FenceSync / ClientWaitSync on the application

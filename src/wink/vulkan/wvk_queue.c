@@ -105,7 +105,7 @@ on_mapped(WGPUMapAsyncStatus status, WGPUStringView message, void *userdata1, vo
    rb->mapped = true;
    if (status != WGPUMapAsyncStatus_Success) {
       rb->failed = true;
-      mesa_loge("wvk: reading host-visible memory back failed: %.*s", wvk_sv_len(message), message.data);
+      mesa_loge("reading host-visible memory back failed: %.*s", wvk_sv_len(message), message.data);
    }
    wvk_platform_signal();
    if (userdata2)

@@ -392,7 +392,7 @@ lower_float64(struct wvk_physical_device *pdev, nir_shader *nir)
       return;
    const nir_shader *library = float64_library(pdev);
    if (!library) {
-      mesa_loge("wvk: a shader of 64-bit floats, without Mesa's library of them");
+      mesa_loge("a shader of 64-bit floats, without Mesa's library of them");
       return;
    }
    /* Variables of them indexed dynamically, which vars_to_ssa leaves:
@@ -3886,7 +3886,7 @@ split_resource_vars(nir_shader *nir, struct lower_state *state)
       const struct wvk_descriptor_set_binding_layout *bl =
          binding_layout(state->info, var->data.descriptor_set, var->data.binding);
       if (!bl) {
-         mesa_loge("wvk: a shader uses set %u binding %u, which its pipeline layout does not have",
+         mesa_loge("a shader uses set %u binding %u, which its pipeline layout does not have",
                    var->data.descriptor_set, var->data.binding);
          state->failed = true;
          continue;
@@ -4141,7 +4141,7 @@ format_storage_images(nir_shader *nir, struct wvk_shader *shader, const struct w
             format = (VkFormat)records->image_format[i];
          shader->key.image_format[i] = format;
       } else {
-         mesa_logw_once("wvk: more storage images without a format than %u", WVK_MAX_UNFORMATTED_IMAGES);
+         mesa_logw_once("more storage images without a format than %u", WVK_MAX_UNFORMATTED_IMAGES);
       }
       /* SPIR-V has no BGRA8 format, which WGSL's storage textures have
        * (bgra8unorm-storage), and which is the same to the shader: RGBA8
@@ -4280,7 +4280,7 @@ face_cubes(nir_shader *nir, struct wvk_shader *shader, uint8_t non_seamless)
                ++i;
             if (i == shader->cube_sample_count) {
                if (i == WVK_MAX_CUBE_SAMPLES) {
-                  mesa_logw_once("wvk: more samplings of cubes than %u, which sample seamlessly", WVK_MAX_CUBE_SAMPLES);
+                  mesa_logw_once("more samplings of cubes than %u, which sample seamlessly", WVK_MAX_CUBE_SAMPLES);
                   continue;
                }
                shader->cube_samples[shader->cube_sample_count++] = pair;
@@ -4481,7 +4481,7 @@ flat_view_instr(nir_builder *b, nir_instr *instr, void *data)
    }
    if (tex->op == nir_texop_tg4) {
       /* WGSL gathers no 3D textures: the component, of the nearest texel. */
-      mesa_logw_once("wvk: a gather from a 2D view of a 3D image, which takes one texel");
+      mesa_logw_once("a gather from a 2D view of a 3D image, which takes one texel");
       tex->op = nir_texop_txl;
       nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
       b->cursor = nir_after_instr(instr);
@@ -4509,7 +4509,7 @@ flat_views(nir_shader *nir, struct wvk_shader *shader, uint8_t views_3d)
           glsl_get_sampler_dim(type) != GLSL_SAMPLER_DIM_2D || glsl_sampler_type_is_array(type))
          continue;
       if (shader->flat_view_count == WVK_MAX_FLAT_VIEWS) {
-         mesa_logw_once("wvk: more 2D textures and images than %u, which have no 2D views of 3D images",
+         mesa_logw_once("more 2D textures and images than %u, which have no 2D views of 3D images",
                         WVK_MAX_FLAT_VIEWS);
          break;
       }
@@ -4614,7 +4614,7 @@ rewrite_resource_instr(nir_builder *b, nir_instr *instr, void *data)
          return false;
       const struct wvk_descriptor_set_binding_layout *bl = binding_layout(state->info, set, binding);
       if (!bl) {
-         mesa_loge("wvk: a shader uses set %u binding %u, which its pipeline layout does not have",
+         mesa_loge("a shader uses set %u binding %u, which its pipeline layout does not have",
                    set, binding);
          state->failed = true;
          return false;
@@ -5294,11 +5294,11 @@ lower_to_words_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    if ((intr->intrinsic == nir_intrinsic_load_ubo || intr->intrinsic == nir_intrinsic_load_ssbo) &&
        intr->def.bit_size != 32) {
-      mesa_loge("wvk: a %u-bit buffer load", intr->def.bit_size);
+      mesa_loge("a %u-bit buffer load", intr->def.bit_size);
       return false;
    }
    if (intr->intrinsic == nir_intrinsic_store_ssbo && intr->src[0].ssa->bit_size != 32) {
-      mesa_loge("wvk: a %u-bit buffer store", intr->src[0].ssa->bit_size);
+      mesa_loge("a %u-bit buffer store", intr->src[0].ssa->bit_size);
       return false;
    }
    b->cursor = nir_before_instr(&intr->instr);
@@ -5789,7 +5789,7 @@ pull_divided_attributes(nir_shader *nir, const struct vk_graphics_pipeline_state
                continue;
             const bool wide = vk_format_description(vi->attributes[location].format)->channel[0].size == 64;
             if ((glsl_get_bit_size(deref->type) == 64) != wide) {
-               mesa_logw_once("wvk: an attribute of 64-bit %s read as %u-bit", wide ? "channels" : "values",
+               mesa_logw_once("an attribute of 64-bit %s read as %u-bit", wide ? "channels" : "values",
                               glsl_get_bit_size(deref->type));
                continue;
             }
@@ -5798,7 +5798,7 @@ pull_divided_attributes(nir_shader *nir, const struct vk_graphics_pipeline_state
             while (slot < shader->pulled_count && shader->pulled_bindings[slot] != binding)
                ++slot;
             if (slot == WVK_MAX_PULLED_BINDINGS) {
-               mesa_logw_once("wvk: more than %u vertex bindings with divisors", WVK_MAX_PULLED_BINDINGS);
+               mesa_logw_once("more than %u vertex bindings with divisors", WVK_MAX_PULLED_BINDINGS);
                continue;
             }
             if (slot == shader->pulled_count)
@@ -6228,7 +6228,7 @@ split_io_structs(nir_shader *nir)
    }
    util_dynarray_foreach(&splits, struct io_split, split) {
       if (split->failed)
-         mesa_logw_once("wvk: a varying struct indexed by a variable");
+         mesa_logw_once("a varying struct indexed by a variable");
       else
          exec_node_remove(&split->var->node);
       util_dynarray_fini(&split->leaves);
@@ -6578,7 +6578,7 @@ reflect_bindings(nir_shader *nir, const struct vk_shader_compile_info *info,
          sb->view_dimension = view_dimension(type);
          sb->format = storage_format(var->data.image.format);
          if (sb->format == WGPUTextureFormat_Undefined) {
-            mesa_loge("wvk: a storage image without a format, which WebGPU needs");
+            mesa_loge("a storage image without a format, which WebGPU needs");
             free(bindings);
             return false;
          }
@@ -7548,7 +7548,7 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
       memcpy(shader->key.merge_binding, records->merge_binding, sizeof(shader->key.merge_binding));
    }
    if (WVK_META_OFFSET + meta_words * 4 > WVK_PUSH_WINDOW)
-      mesa_logw_once("wvk: a pipeline layout of more descriptors than their records have room for");
+      mesa_logw_once("a pipeline layout of more descriptors than their records have room for");
 
    /* Where a geometry or mesh shader records gl_PrimitiveShadingRateEXT,
     * as its variants place it (place_primitive_shading_rate): of its
@@ -8120,7 +8120,7 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
    shader->wgsl[WVK_SHADER_FLIPPED] = gex_wgpu_nir_to_wgsl(nir, stage, false, true, &wi, &error);
    nir = NULL;
    if (!shader->wgsl[WVK_SHADER_FLIPPED]) {
-      mesa_loge("wvk: %s shader compile failed: %s", _mesa_shader_stage_to_string(stage),
+      mesa_loge("%s shader compile failed: %s", _mesa_shader_stage_to_string(stage),
                 error ? error : "?");
       result = vk_errorf(dev, VK_ERROR_UNKNOWN, "shader compile failed: %s", error ? error : "?");
       free(error);
@@ -8131,7 +8131,7 @@ compile_one(struct wvk_device *dev, struct vk_shader_compile_info *info,
          declare_bgra_storage(shader->wgsl[i], *at >> 16, *at & 0xffff);
    }
    if (getenv("WINK_VK_DUMP_WGSL"))
-      fprintf(stderr, "wvk: %s WGSL:\n%s\n", wi.label, shader->wgsl[WVK_SHADER_FLIPPED]);
+      log_dbg("%s WGSL:\n%s\n", wi.label, shader->wgsl[WVK_SHADER_FLIPPED]);
 
    for (uint32_t i = 0; i < WVK_SHADER_VARIANTS; ++i) {
       if (shader->wgsl[i] && (result = make_module(dev, shader->wgsl[i], wi.label, shader->strict_math,
@@ -8367,7 +8367,7 @@ wvk_shader_cull_geometry(struct wvk_device *dev, struct wvk_shader *last, unsign
             source_destroy(dev, gs_src);
          else
             ralloc_free(gs);
-         mesa_logw_once("wvk: cull distances, whose geometry shader could not be made");
+         mesa_logw_once("cull distances, whose geometry shader could not be made");
       }
    }
    simple_mtx_unlock(&src->lock);
@@ -9032,14 +9032,14 @@ wvk_shader_draw_variant(struct wvk_device *dev, struct wvk_shader *shader, const
             }
          }
          if ((shader->bary_uses && !key.bary) || (shader->per_vertex_mask && !key.per_vertex))
-            mesa_logw_once("wvk: barycentric coordinates or inputs of each vertex past the varyings there are");
+            mesa_logw_once("barycentric coordinates or inputs of each vertex past the varyings there are");
       }
       /* The logic op, where it changes anything: COPY is the output as it
        * is. On a single-sampled pass, whose attachments are copied texel
        * for texel; a multisampled one would need each sample's. */
       if (dyn->cb.logic_op_enable && dyn->cb.logic_op != VK_LOGIC_OP_COPY && color_formats) {
          if (samples > 1) {
-            mesa_logw_once("wvk: a logic op on a multisampled pass, which is not done");
+            mesa_logw_once("a logic op on a multisampled pass, which is not done");
          } else {
             for (uint32_t i = 0; i < 8; ++i) {
                if (color_formats[i] && (outputs & BITFIELD_BIT(i)) &&
@@ -9087,7 +9087,7 @@ wvk_shader_draw_variant(struct wvk_device *dev, struct wvk_shader *shader, const
        * copy of a single-sampled attachment, texel for texel. */
       if (dyn->ds.depth.bounds_test.enable && has_depth) {
          if (samples > 1)
-            mesa_logw_once("wvk: a depth bounds test on a multisampled pass, which is not done");
+            mesa_logw_once("a depth bounds test on a multisampled pass, which is not done");
          else
             key.depth_bounds = 1;
       }
@@ -9241,7 +9241,7 @@ variant_for(struct wvk_device *dev, struct wvk_shader *shader, const struct wvk_
       /* A variant that failed is kept as none, not tried at every draw. */
       if (getenv("WINK_VK_VARIANT_LOG")) {
          const struct wvk_shader_key *own = &shader->key;
-         fprintf(stderr, "wvk: %s shader %" PRIu64 " variant:%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+         log_dbg("%s shader %" PRIu64 " variant:%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                  _mesa_shader_stage_to_string(shader->vk.stage), shader->id,
                  key.pulled != own->pulled ? " vertex input" : "",
                  memcmp(key.fs_inputs, own->fs_inputs, sizeof(key.fs_inputs)) ? " varyings" : "",
@@ -9282,9 +9282,9 @@ variant_for(struct wvk_device *dev, struct wvk_shader *shader, const struct wvk_
             cache_variant(dev, digest, variant);
       }
       if (getenv("WINK_VK_VARIANT_LOG"))
-         fprintf(stderr, "wvk: variant made in %.2f ms\n", (os_time_get_nano() - started) / 1e6);
+         log_dbg("variant made in %.2f ms\n", (os_time_get_nano() - started) / 1e6);
       if (!variant)
-         mesa_logw_once("wvk: a shader's variant for a draw or dispatch failed to compile");
+         mesa_logw_once("a shader's variant for a draw or dispatch failed to compile");
       struct wvk_shader_key *k = ralloc(src->variants, struct wvk_shader_key);
       if (k) {
          *k = key;

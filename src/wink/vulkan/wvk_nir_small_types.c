@@ -540,7 +540,7 @@ widen_impl(nir_function_impl *impl, nir_shader *nir)
                break;
             }
             if (nir_intrinsic_infos[intr->intrinsic].has_dest && is_small(intr->def.bit_size)) {
-               mesa_loge("wvk: a %u-bit %s", intr->def.bit_size, nir_intrinsic_infos[intr->intrinsic].name);
+               mesa_loge("a %u-bit %s", intr->def.bit_size, nir_intrinsic_infos[intr->intrinsic].name);
                break;
             }
             /* Other sources that were small are words now, as intrinsics

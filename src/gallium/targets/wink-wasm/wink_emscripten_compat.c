@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #define WINK_BUILDING 1
 #include "wink_emscripten_compat.h"
+#include "wink_log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,7 +56,7 @@ wink_webgl_create_context(const char *target, const EmscriptenWebGLContextAttrib
    ia.flags = next_init_flags;
    int status = wink_init(&ia);
    if (status != WINK_OK) {
-      fprintf(stderr, "wink: %s\n", wink_status_string(status));
+      log_err("%s\n", wink_status_string(status));
       return 0;
    }
 
@@ -81,7 +82,7 @@ wink_webgl_create_context(const char *target, const EmscriptenWebGLContextAttrib
    if (pair->surface)
       pair->context = wink_context_create(&next_context, &status);
    if (!pair->context) {
-      fprintf(stderr, "wink: %s\n", wink_status_string(status));
+      log_err("%s\n", wink_status_string(status));
       wink_surface_destroy(pair->surface);
       free(pair);
       return 0;

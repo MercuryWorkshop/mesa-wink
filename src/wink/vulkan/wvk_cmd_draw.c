@@ -1210,7 +1210,7 @@ wvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       case MESA_SHADER_MESH: st->bound_mesh = shader; break;
       default:
          if (shader)
-            mesa_logw_once("wvk: %s shaders are not supported", _mesa_shader_stage_to_string(stages[i]));
+            mesa_logw_once("%s shaders are not supported", _mesa_shader_stage_to_string(stages[i]));
          break;
       }
    }
@@ -2176,7 +2176,7 @@ snapshot_feedback(struct wvk_cmd_buffer *cmd, const struct wvk_layout *layout)
          else
             copy = wvk_image_snapshot(dev->wgpu, d->view_image, d->view_texture, replay->encoder);
          if (!copy) {
-            mesa_logw_once("wvk: a pass reads a multisampled depth image it renders to");
+            mesa_logw_once("a pass reads a multisampled depth image it renders to");
             continue;
          }
          const struct wvk_snapshot snapshot = { d->view_image, key, copy };
@@ -2606,7 +2606,7 @@ build_render_key(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_render_key
          ++slot;
       if (slot == k->vb_count) {
          if (slot == ARRAY_SIZE(k->vb_bindings)) {
-            mesa_logw_once("wvk: a pipeline reads more vertex buffers than WebGPU has");
+            mesa_logw_once("a pipeline reads more vertex buffers than WebGPU has");
             continue;
          }
          k->vb_bindings[k->vb_count] = a->binding;
@@ -2755,7 +2755,7 @@ get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool ind
       return NULL;
    build_render_key(cmd, indexed, &key->key);
    if (key->key.unfetchable) {
-      mesa_logw_once("wvk: a draw of a vertex format neither WebGPU nor the vertex shader can read");
+      mesa_logw_once("a draw of a vertex format neither WebGPU nor the vertex shader can read");
       free(key);
       return NULL;
    }
@@ -2914,7 +2914,7 @@ set_pulled_buffers(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, struct wv
       const uint64_t size = MIN2(whole, pdev->limits.maxStorageBufferBindingSize) & ~3ull;
       const uint64_t offset = MIN2(vb->offset, whole - size) & ~255ull;
       if (vb->offset + vb->size > offset + size)
-         mesa_logw_once("wvk: a vertex buffer the shader pulls reaches past what a binding can");
+         mesa_logw_once("a vertex buffer the shader pulls reaches past what a binding can");
       *d = (struct wvk_driver_buffer){ vb->mem->buffer, vb->mem->serial, (uint32_t)offset, size };
       starts[i] = (uint32_t)(vb->offset - offset);
       wvk_replay_read(replay, vb->mem, vb->offset, vb->size);
@@ -2962,7 +2962,7 @@ blend_constant(struct wvk_bound_state *st, const struct vk_dynamic_graphics_stat
    }
    const uint32_t written = st->fs ? st->fs->io_mask & dyn->cb.color_write_enables : 0;
    if (wvk_shader_blend_mask(dyn, written)) {
-      mesa_logw_once("wvk: colour blend factors with both CONSTANT_COLOR and CONSTANT_ALPHA, not blended");
+      mesa_logw_once("colour blend factors with both CONSTANT_COLOR and CONSTANT_ALPHA, not blended");
       return (WGPUColor){ bc[0], bc[1], bc[2], bc[3] };
    }
    if (alpha)
@@ -3176,11 +3176,11 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    }
 
    if (!pass) {
-      mesa_logw_once("wvk: a draw outside a render pass");
+      mesa_logw_once("a draw outside a render pass");
       return false;
    }
    if (!st->vs) {
-      mesa_logw_once("wvk: a draw without a vertex shader");
+      mesa_logw_once("a draw without a vertex shader");
       return false;
    }
    /* A pass of several layers, but for its views, is one per layer: what
@@ -3192,7 +3192,7 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    if (dyn->rs.rasterizer_discard_enable || dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK)
       return false;
    if (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN && !replay->list_topology) {
-      mesa_logw_once("wvk: an indirect draw of a triangle fan");
+      mesa_logw_once("an indirect draw of a triangle fan");
       return false;
    }
 
@@ -3243,7 +3243,7 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
       if (copied)
          continue;
       if (!uses[i].write && uses[i].group == UINT32_MAX && writes_buffer(uses, n, uses[i].buffer))
-         mesa_logw_once("wvk: a draw writes a buffer it reads vertices, indices or its command from");
+         mesa_logw_once("a draw writes a buffer it reads vertices, indices or its command from");
       restart |= pass_conflicts(replay, uses[i].buffer, uses[i].write);
    }
    if (restart)
@@ -4227,13 +4227,13 @@ pulls_every_attribute(const struct wvk_cmd_buffer *cmd, const char *what)
    u_foreach_bit(location, dyn->vi->attributes_valid & st->bound_vs->attribs_read) {
       const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
       if (!wvk_format_vertex_pullable(a->format)) {
-         mesa_logw_once("wvk: %s of an attribute the shader cannot read itself, drawn a pixel wide", what);
+         mesa_logw_once("%s of an attribute the shader cannot read itself, drawn a pixel wide", what);
          return false;
       }
       bindings |= BITFIELD_BIT(a->binding);
    }
    if (util_bitcount(bindings) > WVK_MAX_PULLED_BINDINGS) {
-      mesa_logw_once("wvk: %s of more than %u vertex buffers, drawn a pixel wide", what, WVK_MAX_PULLED_BINDINGS);
+      mesa_logw_once("%s of more than %u vertex buffers, drawn a pixel wide", what, WVK_MAX_PULLED_BINDINGS);
       return false;
    }
    return true;
@@ -4307,7 +4307,7 @@ draw_lines(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t co
    if (!segments || !instances)
       return;
    if ((uint64_t)segments * 6 > UINT32_MAX || bytes > pdev->limits.maxStorageBufferBindingSize) {
-      mesa_logw_once("wvk: a draw of more wide lines than their positions fit a binding");
+      mesa_logw_once("a draw of more wide lines than their positions fit a binding");
       return;
    }
    WGPUBuffer capture = wvk_replay_temp_buffer(dev, replay, MAX2(bytes, 16), WGPUBufferUsage_Storage, NULL);
@@ -4315,7 +4315,7 @@ draw_lines(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t co
       return;
    st->capture = (struct wvk_driver_buffer){ capture, ++dev->temp_serial | (1ull << 62), 0, MAX2(bytes, 16) };
    if (!run_vertices(cmd, 2, indexed, first, count, instances, base_vertex, first_instance, draw_id)) {
-      mesa_logw_once("wvk: wide lines whose vertex shader could not be made a compute shader");
+      mesa_logw_once("wide lines whose vertex shader could not be made a compute shader");
       return;
    }
    const float width = dyn->rs.line.width;
@@ -4410,11 +4410,11 @@ run_vertex_writes(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint
       return;
    const uint64_t total = (uint64_t)count * instances;
    if (total > UINT32_MAX) {
-      mesa_logw_once("wvk: a vertex shader's storage writes for more vertices than can be numbered");
+      mesa_logw_once("a vertex shader's storage writes for more vertices than can be numbered");
       return;
    }
    if (!run_vertices(cmd, 1, indexed, first, count, instances, base_vertex, first_instance, draw_id))
-      mesa_logw_once("wvk: a vertex shader's storage writes, which could not be made a compute shader");
+      mesa_logw_once("a vertex shader's storage writes, which could not be made a compute shader");
 }
 
 /* The draw's vertex shader run as compute (run_vertices in wvk_shader.c),
@@ -4516,7 +4516,7 @@ draw_points(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t c
    if (!count || !instances)
       return;
    if ((uint64_t)first * 6 + (uint64_t)count * 6 > UINT32_MAX) {
-      mesa_logw_once("wvk: a draw of more points than six vertices each can number");
+      mesa_logw_once("a draw of more points than six vertices each can number");
       return;
    }
    if (!bind_index_storage(cmd, indexed))
@@ -4547,7 +4547,7 @@ draw_point_list(struct wvk_cmd_buffer *cmd, const struct wvk_driver_buffer *list
    struct wvk_replay *replay = cmd->replay;
    struct wvk_bound_state *st = replay->state;
    if ((uint64_t)count * 6 > UINT32_MAX) {
-      mesa_logw_once("wvk: a draw of more points than six vertices each can number");
+      mesa_logw_once("a draw of more points than six vertices each can number");
       return;
    }
    st->index = *list;
@@ -4961,11 +4961,11 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
    const uint32_t prims = geometry_primitives(topology, gs->gs_input, count);
    if (!prims) {
       if (!geometry_primitives(topology, gs->gs_input, 1024))
-         mesa_logw_once("wvk: a draw of a topology its geometry shader does not take");
+         mesa_logw_once("a draw of a topology its geometry shader does not take");
       return;
    }
    if (indexed && dyn->ia.primitive_restart_enable)
-      mesa_logw_once("wvk: an indexed draw with a geometry shader, whose primitives do not restart");
+      mesa_logw_once("an indexed draw with a geometry shader, whose primitives do not restart");
    const uint64_t total = (uint64_t)prims * instances * gs->gs_invocations;
    const uint32_t per = wvk_geometry_indices(gs->gs_output, gs->gs_max_vertices);
    const uint64_t limit = pdev->limits.maxStorageBufferBindingSize;
@@ -4976,7 +4976,7 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
    struct wvk_shader *vs =
       wvk_shader_draw_variant(dev, st->bound_vs, NULL, dyn, 1, false, NULL, &images, WVK_DRAW_PRIMITIVES, 3, 0);
    if (!vs || vs->vk.stage != MESA_SHADER_COMPUTE) {
-      mesa_logw_once("wvk: a vertex shader before a geometry shader, which could not be made a compute shader");
+      mesa_logw_once("a vertex shader before a geometry shader, which could not be made a compute shader");
       return;
    }
    const uint64_t records = (uint64_t)count * instances * wvk_record_stride(vs->record_vars);
@@ -4986,7 +4986,7 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
                                                        gs == st->bound_gs ? wvk_replay_stats(replay) : 0);
    struct wvk_shader *passthrough = wvk_shader_geometry_variant(dev, gs, 2, 0, st->fs, dyn, false, quads, 0);
    if (!cs || !passthrough) {
-      mesa_logw_once("wvk: a geometry shader that could not be made compute");
+      mesa_logw_once("a geometry shader that could not be made compute");
       return;
    }
    /* A pass drawn a layer at a time draws in its others only what chooses
@@ -4998,7 +4998,7 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
    const uint64_t vertices = (1 + total * streams * gs->gs_max_vertices) * wvk_record_stride(gs->record_vars);
    const uint64_t indices = total * per;
    if (records > limit || vertices > limit || indices * streams * 4 > limit || total > UINT32_MAX) {
-      mesa_logw_once("wvk: a draw with a geometry shader of more than its buffers can bind");
+      mesa_logw_once("a draw with a geometry shader of more than its buffers can bind");
       return;
    }
    /* The submit's, draw after draw (scratch). */
@@ -5238,7 +5238,7 @@ draw_mesh(struct wvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz, WGP
    struct wvk_shader *task_cs =
       task ? wvk_shader_mesh_variant(dev, task, 1, false, NULL, dyn, stats, &task_views) : NULL;
    if (!mesh_cs || !mesh_vs || (task && !task_cs) || !mesh_pipelines(dev)) {
-      mesa_logw_once("wvk: mesh or task shaders that could not be made compute");
+      mesa_logw_once("mesh or task shaders that could not be made compute");
       return;
    }
 
@@ -5260,12 +5260,12 @@ draw_mesh(struct wvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz, WGP
    if (task) {
       task_capacity = MIN3(indirect ? 65536 : direct, limit / payload, limit / 16);
       if (!indirect && direct > task_capacity)
-         mesa_logw_once("wvk: a mesh draw of more task workgroups than its buffers hold, drawn as many as they do");
+         mesa_logw_once("a mesh draw of more task workgroups than its buffers hold, drawn as many as they do");
    } else if (!indirect) {
       mesh_capacity = MIN2(mesh_capacity, direct);
       rounds = DIV_ROUND_UP(direct, mesh_capacity);
       if (rounds > WVK_MESH_MAX_ROUNDS) {
-         mesa_logw_once("wvk: a mesh draw of more workgroups than its rounds hold, drawn as many as they do");
+         mesa_logw_once("a mesh draw of more workgroups than its rounds hold, drawn as many as they do");
          rounds = WVK_MESH_MAX_ROUNDS;
       }
    }
@@ -5542,7 +5542,7 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    struct wvk_shader *vs =
       wvk_shader_draw_variant(dev, st->bound_vs, NULL, dyn, 1, false, NULL, &images, WVK_DRAW_PRIMITIVES, 3, 0);
    if (!vs || vs->vk.stage != MESA_SHADER_COMPUTE) {
-      mesa_logw_once("wvk: a vertex shader before tessellation, which could not be made a compute shader");
+      mesa_logw_once("a vertex shader before tessellation, which could not be made a compute shader");
       return;
    }
    struct wvk_shader *control = wvk_shader_tess_variant(dev, tcs, 1, vs->record_vars, 0, 0, NULL, false);
@@ -5552,7 +5552,7 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    const bool quads = replay->draw_points;
    struct wvk_shader *passthrough = wvk_shader_tess_variant(dev, tes, 2, 0, 0, 0, st->fs, quads && !draw_gs(cmd));
    if (!control || !evaluation || !passthrough || !tessellator_pipelines(dev)) {
-      mesa_logw_once("wvk: tessellation shaders that could not be made compute");
+      mesa_logw_once("tessellation shaders that could not be made compute");
       return;
    }
    if (replay->pass_layered && !replay->pass_multiview && replay->pass_layer && !passthrough->writes_layer)
@@ -5574,7 +5574,7 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    const uint64_t indices_capacity = MIN3(patches * WVK_TESS_MAX_INDICES, budget / 4, 1u << 24);
    const uint64_t counts_bytes = (patches * 4 + 28) * 4;
    if (records > limit || control_bytes > limit || patch_bytes > limit) {
-      mesa_logw_once("wvk: a tessellated draw of more than its buffers can bind");
+      mesa_logw_once("a tessellated draw of more than its buffers can bind");
       return;
    }
    /* The submit's, draw after draw: each a worst case, which new ones for
@@ -5602,14 +5602,14 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    WGPUBuffer gs_out = NULL, gs_list = NULL;
    if (gs) {
       if (mesa_vertices_per_prim(gs->gs_input) != prim_vertices) {
-         mesa_logw_once("wvk: a geometry shader of other primitives than tessellation makes");
+         mesa_logw_once("a geometry shader of other primitives than tessellation makes");
          return;
       }
       gs_cs = wvk_shader_geometry_variant(dev, gs, 1, evaluation->record_vars, NULL, dyn, true, false,
                                           gs == st->bound_gs ? wvk_replay_stats(replay) : 0);
       gs_draw = wvk_shader_geometry_variant(dev, gs, 2, 0, st->fs, dyn, false, quads, 0);
       if (!gs_cs || !gs_draw) {
-         mesa_logw_once("wvk: a geometry shader after tessellation that could not be made compute");
+         mesa_logw_once("a geometry shader after tessellation that could not be made compute");
          return;
       }
       gs_per = wvk_geometry_indices(gs->gs_output, gs->gs_max_vertices);
@@ -5841,7 +5841,7 @@ count_indirect_draws(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_
    if (!wvk_replay_stats(cmd->replay))
       return;
    if (!b.mem || !b.mem->host) {
-      mesa_logw_once("wvk: an indirect draw in memory the host has no copy of, which pipeline statistics miss");
+      mesa_logw_once("an indirect draw in memory the host has no copy of, which pipeline statistics miss");
       return;
    }
    for (uint32_t i = 0; i < draws; ++i) {
@@ -6271,7 +6271,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
     * counts: as the host has the draws. */
    if (st->bound_tes || draw_gs(cmd)) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw with tessellation or a geometry shader, in memory the host has no "
+         mesa_logw_once("an indirect draw with tessellation or a geometry shader, in memory the host has no "
                         "copy of");
          return;
       }
@@ -6294,7 +6294,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
    /* Lists that restart, each draw as the host has it (draw_list_restarts). */
    if (indexed && restarts_list(cmd)) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw of a list that restarts, in memory the host has no copy of");
+         mesa_logw_once("an indirect draw of a list that restarts, in memory the host has no copy of");
          return;
       }
       const bool points = replay->draw_points, lines = replay->draw_lines;
@@ -6311,7 +6311,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
    /* The vertex shader's storage writes, of each draw as the host has it. */
    if (st->bound_vs && st->bound_vs->writes_storage) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw's vertex shader storage writes, in memory the host has no copy of");
+         mesa_logw_once("an indirect draw's vertex shader storage writes, in memory the host has no copy of");
       } else {
          for (uint32_t i = 0; i < drawCount; ++i) {
             const uint8_t *at = (const uint8_t *)b.mem->host + b.offset + (uint64_t)i * stride;
@@ -6355,7 +6355,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
    const bool polygon = polygon_list(cmd, &mode, &list, b.mem && b.mem->host);
    if (polygon || cmd->vk.dynamic_graphics_state.ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw of a triangle fan, or not filled, in memory the host has no copy of");
+         mesa_logw_once("an indirect draw of a triangle fan, or not filled, in memory the host has no copy of");
          return;
       }
       for (uint32_t i = 0; i < drawCount; ++i) {
@@ -6773,11 +6773,11 @@ flush_dispatch(struct wvk_cmd_buffer *cmd, struct wvk_bound_buffer *indirect)
    bound_views(wvk_cmd_buffer_device(cmd), st, WVK_BIND_COMPUTE, st->bound_cs, &images);
    st->cs = wvk_shader_dispatch_variant(dev, st->bound_cs, &images);
    if (!st->cs) {
-      mesa_logw_once("wvk: a dispatch without a compute shader");
+      mesa_logw_once("a dispatch without a compute shader");
       return NULL;
    }
    if (replay->pass) {
-      mesa_logw_once("wvk: a dispatch inside a render pass");
+      mesa_logw_once("a dispatch inside a render pass");
       return NULL;
    }
    struct wvk_compute_pipeline *p = get_compute_pipeline(dev, st, st->cs, WVK_BIND_COMPUTE);
@@ -6886,7 +6886,7 @@ wvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevice
          memcpy(groups, (const uint8_t *)src->mem->host + src->offset + offset, sizeof(groups));
          count_dispatch(cmd, groups[0], groups[1], groups[2]);
       } else {
-         mesa_logw_once("wvk: an indirect dispatch in memory the host has no copy of, which pipeline statistics "
+         mesa_logw_once("an indirect dispatch in memory the host has no copy of, which pipeline statistics "
                         "miss");
       }
    }
@@ -7016,7 +7016,7 @@ wvk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instance
       if (c.mem && c.mem->host)
          memcpy(&bytes, (const uint8_t *)c.mem->host + c.offset, 4);
       else
-         mesa_logw_once("wvk: a draw by a counter's byte count in memory the host has no copy of");
+         mesa_logw_once("a draw by a counter's byte count in memory the host has no copy of");
       const uint32_t vertices = bytes > counterOffset ? (bytes - counterOffset) / MAX2(vertexStride, 1) : 0;
       cmd->replay->cond_gpu = cond == WVK_CONDITION_GPU;
       draw_arrays(cmd, vertices, instanceCount, 0, firstInstance, 0);

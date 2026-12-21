@@ -48,12 +48,21 @@
 #include <windows.h>
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#ifdef __EMSCRIPTEN_PTHREADS__
+#include <emscripten/proxying.h>
+#include <emscripten/threading.h>
+#endif
+#endif
+
 enum mesa_log_control {
    MESA_LOG_CONTROL_NULL = 1 << 0,
    MESA_LOG_CONTROL_FILE = 1 << 1,
    MESA_LOG_CONTROL_SYSLOG = 1 << 2,
    MESA_LOG_CONTROL_ANDROID = 1 << 3,
    MESA_LOG_CONTROL_WINDBG = 1 << 4,
+   MESA_LOG_CONTROL_CONSOLE = 1 << 5,
    MESA_LOG_CONTROL_LOGGER_MASK = 0xff,
 
    MESA_LOG_CONTROL_WAIT = 1 << 8,
@@ -72,6 +81,7 @@ static const struct debug_control mesa_log_control_options[] = {
    { "syslog", MESA_LOG_CONTROL_SYSLOG },
    { "android", MESA_LOG_CONTROL_ANDROID },
    { "windbg", MESA_LOG_CONTROL_WINDBG },
+   { "console", MESA_LOG_CONTROL_CONSOLE },
    /* flags */
    { "wait", MESA_LOG_CONTROL_WAIT },
    { NULL, 0 },
@@ -124,6 +134,8 @@ mesa_log_init_once(void)
       /* pick the default loggers */
 #if DETECT_OS_ANDROID
       mesa_log_control |= MESA_LOG_CONTROL_ANDROID;
+#elif defined(__EMSCRIPTEN__)
+      mesa_log_control |= MESA_LOG_CONTROL_CONSOLE;
 #else
       mesa_log_control |= MESA_LOG_CONTROL_FILE;
 #endif
@@ -424,6 +436,79 @@ logger_windbg(enum mesa_log_level level,
 
 #endif /* DETECT_OS_WINDOWS */
 
+#ifdef __EMSCRIPTEN__
+
+static inline int
+level_to_console(enum mesa_log_level l)
+{
+   switch (l) {
+   case MESA_LOG_ERROR: return EM_LOG_CONSOLE | EM_LOG_ERROR;
+   case MESA_LOG_WARN: return EM_LOG_CONSOLE | EM_LOG_WARN;
+   case MESA_LOG_INFO: return EM_LOG_CONSOLE | EM_LOG_INFO;
+   case MESA_LOG_DEBUG: return EM_LOG_CONSOLE | EM_LOG_DEBUG;
+   case MESA_NUM_LOG_LEVELS:
+      break;
+   }
+
+   UNREACHABLE("bad mesa_log_level");
+}
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+struct console_message {
+   int flags;
+   char text[];
+};
+
+static void
+console_message_print(void *data)
+{
+   struct console_message *m = data;
+   emscripten_log(m->flags, "%s", m->text);
+   free(m);
+}
+#endif
+
+/* console.error, .warn, .info or .debug. A worker's message goes to the
+ * page's console, as its stderr does: a page that shows its log hooks that
+ * one. */
+static void
+logger_console(enum mesa_log_level level,
+               const char *tag,
+               const char *format,
+               va_list va)
+{
+   char local_msg[1024];
+   char *msg = logger_vasnprintf(local_msg, sizeof(local_msg),
+         mesa_log_file_affixes & LOGGER_VASNPRINTF_AFFIX_TAG,
+         level, tag, format, va);
+   const int flags = level_to_console(level);
+
+#ifdef __EMSCRIPTEN_PTHREADS__
+   if (!emscripten_is_main_runtime_thread()) {
+      const size_t size = strlen(msg) + 1;
+      struct console_message *m = malloc(sizeof(*m) + size);
+      if (m) {
+         m->flags = flags;
+         memcpy(m->text, msg, size);
+         if (emscripten_proxy_async(emscripten_proxy_get_system_queue(),
+                                    emscripten_main_runtime_thread_id(),
+                                    console_message_print, m)) {
+            if (msg != local_msg)
+               free(msg);
+            return;
+         }
+         free(m);
+      }
+   }
+#endif
+   emscripten_log(flags, "%s", msg);
+
+   if (msg != local_msg)
+      free(msg);
+}
+
+#endif /* __EMSCRIPTEN__ */
+
 /* This is for use with debug functions that take a FILE, such as
  * nir_print_shader, although switching to nir_log_shader* is preferred.
  */
@@ -464,6 +549,9 @@ mesa_log_v(enum mesa_log_level level, const char *tag, const char *format,
 #endif
 #if DETECT_OS_WINDOWS
       { MESA_LOG_CONTROL_WINDBG, logger_windbg },
+#endif
+#ifdef __EMSCRIPTEN__
+      { MESA_LOG_CONTROL_CONSOLE, logger_console },
 #endif
    };
 

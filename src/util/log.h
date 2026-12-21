@@ -46,7 +46,8 @@ enum mesa_log_level {
    MESA_NUM_LOG_LEVELS,
 };
 
-#if MESA_DEBUG
+/* A browser's console has levels of its own, to hide debug messages by. */
+#if MESA_DEBUG || defined(__EMSCRIPTEN__)
 #define MESA_DEFAULT_LOG_LEVEL MESA_LOG_DEBUG
 #else
 #define MESA_DEFAULT_LOG_LEVEL MESA_LOG_INFO

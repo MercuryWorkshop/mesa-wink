@@ -132,7 +132,7 @@ ws.addEventListener('message', (e) => {
     pending.get(msg.id)(msg);
     pending.delete(msg.id);
   } else if (msg.method === 'Runtime.consoleAPICalled') {
-    console.log('[page]', msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
+    console.log(msg.params.type === 'log' ? '[page]' : `[page ${msg.params.type}]`, msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
   } else if (msg.method === 'Debugger.paused') {
     // --pause-after: where the page was, innermost first.
     console.log('[paused]\n  ' + msg.params.callFrames.map((f) => f.functionName || '(anonymous)').join('\n  '));
