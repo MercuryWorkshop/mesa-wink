@@ -11,6 +11,7 @@
  *   sections  one set, and a vertex buffer slice for every draw
  *   same      a multi-draw's commands as draws of their own
  *   multi     vkCmdDrawMultiIndexedEXT
+ *   fans      the same of triangle fans, which the driver makes lists of
  *   mixed     two pipelines, two sets, blend constants and scissors taken in
  *             turn: what one draw set, the next must not keep
  */
@@ -24,8 +25,8 @@
 enum { COLUMNS = 40, ROWS = 25, CELL = 4, CELLS = COLUMNS * ROWS, W = COLUMNS * CELL, H = ROWS * CELL,
        FRAMES = 12 };
 
-enum mode { SETS, DYNAMIC, SECTIONS, SAME, MULTI, MIXED, MODES };
-static const char *const names[] = { "sets", "dynamic", "sections", "same", "multi", "mixed" };
+enum mode { SETS, DYNAMIC, SECTIONS, SAME, MULTI, FANS, MIXED, MODES };
+static const char *const names[] = { "sets", "dynamic", "sections", "same", "multi", "fans", "mixed" };
 
 static double
 now_ms(void)
@@ -44,7 +45,7 @@ cell_color(int i, uint8_t rgb[3])
 }
 
 static VkPipeline
-make_pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, bool constant)
+make_pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, VkPrimitiveTopology topology, bool constant)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    const VkPipelineShaderStageCreateInfo stages[] = {
@@ -75,7 +76,7 @@ make_pipeline(VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs, boo
       },
       .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         .topology = topology,
       },
       .pViewportState = &(VkPipelineViewportStateCreateInfo){
          .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1,
@@ -127,10 +128,10 @@ main(void)
 
    /* Every cell's quad in its colour, then all of them in white. */
    struct buffer vertices = make_buffer(2 * CELLS * 4 * 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, HOST);
-   struct buffer indices = make_buffer(12, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HOST);
+   struct buffer indices = make_buffer(20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HOST);
    struct buffer uniforms = make_buffer((CELLS + 2) * 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HOST);
    struct buffer out = make_buffer(W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, HOST);
-   memcpy(indices.map, (const uint16_t[6]){ 0, 1, 2, 0, 2, 3 }, 12);
+   memcpy(indices.map, (const uint16_t[10]){ 0, 1, 2, 0, 2, 3, 0, 1, 2, 3 }, 20);
    float *v = vertices.map;
    for (int white = 0; white < 2; ++white) {
       for (int i = 0; i < CELLS; ++i) {
@@ -171,7 +172,7 @@ main(void)
 
    VkDescriptorSetLayout set_layouts[2];
    VkPipelineLayout layouts[2];
-   VkPipeline pipelines[2], constant;
+   VkPipeline pipelines[2], constant, fans;
    VkShaderModule vs = make_module(spv_cells_vert, sizeof(spv_cells_vert));
    VkShaderModule fs = make_module(spv_cells_frag, sizeof(spv_cells_frag));
    for (int dynamic = 0; dynamic < 2; ++dynamic) {
@@ -187,9 +188,10 @@ main(void)
          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
          .pSetLayouts = &set_layouts[dynamic],
       }, NULL, &layouts[dynamic]));
-      pipelines[dynamic] = make_pipeline(layouts[dynamic], vs, fs, false);
+      pipelines[dynamic] = make_pipeline(layouts[dynamic], vs, fs, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false);
    }
-   constant = make_pipeline(layouts[0], vs, fs, true);
+   constant = make_pipeline(layouts[0], vs, fs, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true);
+   fans = make_pipeline(layouts[0], vs, fs, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, false);
    VkDescriptorPool sets_pool;
    VK(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = CELLS + 2, .poolSizeCount = 3,
@@ -199,9 +201,11 @@ main(void)
       },
    }, NULL, &sets_pool));
 
-   VkMultiDrawIndexedInfoEXT commands[CELLS];
-   for (int i = 0; i < CELLS; ++i)
+   VkMultiDrawIndexedInfoEXT commands[CELLS], fan_commands[CELLS];
+   for (int i = 0; i < CELLS; ++i) {
       commands[i] = (VkMultiDrawIndexedInfoEXT){ 0, 6, i * 4 };
+      fan_commands[i] = (VkMultiDrawIndexedInfoEXT){ 6, 4, i * 4 };
+   }
 
    for (enum mode mode = 0; mode < MODES; ++mode) {
       double times[FRAMES], record = 0;
@@ -227,7 +231,7 @@ main(void)
          vkCmdSetViewport(cmd, 0, 1, &(VkViewport){ 0, 0, W, H, 0, 1 });
          vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){ { 0, 0 }, { W, H } });
          vkCmdBindIndexBuffer(cmd, indices.buffer, 0, VK_INDEX_TYPE_UINT16);
-         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[mode == DYNAMIC]);
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mode == FANS ? fans : pipelines[mode == DYNAMIC]);
          const bool tinted = mode == SETS || mode == DYNAMIC;
          const VkDeviceSize whites = CELLS * 4 * 20;
          vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &(VkDeviceSize){ tinted ? whites : 0 });
@@ -260,9 +264,9 @@ main(void)
          }
          if (mode != SETS && mode != DYNAMIC)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[0], 0, 1, &set[0], 0, NULL);
-         if (mode == MULTI)
-            draw_multi(cmd, CELLS, commands, 1, 0, sizeof(commands[0]), NULL);
-         for (int i = 0; i < CELLS && mode != SETS && mode != MULTI; ++i) {
+         if (mode == MULTI || mode == FANS)
+            draw_multi(cmd, CELLS, mode == FANS ? fan_commands : commands, 1, 0, sizeof(commands[0]), NULL);
+         for (int i = 0; i < CELLS && mode != SETS && mode != MULTI && mode != FANS; ++i) {
             if (mode == DYNAMIC) {
                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layouts[1], 0, 1, &set[0], 1,
                                        &(uint32_t){ i * 256 });
@@ -335,6 +339,7 @@ main(void)
 
    vkDestroyDescriptorPool(dev, sets_pool, NULL);
    vkDestroyPipeline(dev, constant, NULL);
+   vkDestroyPipeline(dev, fans, NULL);
    for (int i = 0; i < 2; ++i) {
       vkDestroyPipeline(dev, pipelines[i], NULL);
       vkDestroyPipelineLayout(dev, layouts[i], NULL);

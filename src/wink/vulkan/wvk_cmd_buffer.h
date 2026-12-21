@@ -112,6 +112,11 @@ struct wvk_replay {
    /* What the current pass has been given, so that a draw gives it only
     * what is new (wvk_cmd_draw.c). */
    struct wvk_emitted *emitted;
+   /* Whether the last draw needed nothing done for it alone (flush_draw);
+    * and whether it was the application's, as one WebGPU draw, too, so
+    * that another of the same state is only its draw call
+    * (vkCmdDrawMulti*EXT). */
+   bool plain_draw, repeatable;
 
    /* A render pass of several layers or views is replayed once for each
     * (wvk_cmd_buffer.c): which one this is, and whether they are views. */

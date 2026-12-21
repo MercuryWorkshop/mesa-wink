@@ -2641,6 +2641,7 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
                                  reads_snapshot(replay, bgl, bound->set));
       WGPUBindGroup bg;
       if (reads_copies) {
+         replay->plain_draw = false;
          /* A group of the driver's bindings alone has no set. */
          if (bound->set)
             upload_inline_blocks(dev, bound->set);
@@ -3416,6 +3417,12 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    set_viewport_scissor(cmd, pass);
    const WGPUColor blend = blend_constant(st, dyn, replay->rendering.color_count);
    st->graphics_layout = p->layout;
+   /* Not a draw that writes buffers, which the next might read, nor one
+    * whose parameters its shader reads. */
+   replay->plain_draw = !st->vs->uses_draw_parameters && !(replay->precise_view && !replay->query_held) &&
+                        !wvk_replay_stats(replay);
+   for (uint32_t i = 0; i < n; ++i)
+      replay->plain_draw &= !uses[i].write;
    if (st->vs->pulled_count)
       set_pulled_buffers(dev, cmd, replay, st->vs);
    const bool bound = bind_groups(dev, replay, p->layout, WVK_BIND_GRAPHICS, pass, NULL, false);
@@ -3524,6 +3531,14 @@ next_viewport(struct wvk_cmd_buffer *cmd, uint32_t v, uint32_t n, uint32_t faces
    cmd->replay->draw_viewport = v < n ? v / faces : 0;
    cmd->replay->draw_face = v < n && faces > 1 ? 1 + v % faces : 0;
    return v < n;
+}
+
+/* Whether a draw is one WebGPU draw, that runs nothing before it. */
+static bool
+draws_once(const struct wvk_cmd_buffer *cmd)
+{
+   const struct wvk_shader *vs = cmd->replay->state->bound_vs;
+   return draw_faces(cmd) * draw_viewports(cmd) == 1 && !(vs && vs->writes_storage);
 }
 
 #define foreach_viewport(cmd)                                                                          \
@@ -6037,6 +6052,8 @@ draw_arrays(struct wvk_cmd_buffer *cmd, uint32_t vertexCount, uint32_t instanceC
    }
    WGPUBuffer predicated =
       predicated_draw(cmd, (const uint32_t[4]){ vertexCount, instanceCount, firstVertex, firstInstance }, 4);
+   const bool once = !predicated && draws_once(cmd);
+   bool repeatable = false;
    foreach_viewport(cmd) {
       set_draw_parameters(cmd->replay->state, NULL, 0, false, (int32_t)firstVertex, firstInstance, draw_id);
       if (!flush_draw(cmd, false))
@@ -6045,7 +6062,9 @@ draw_arrays(struct wvk_cmd_buffer *cmd, uint32_t vertexCount, uint32_t instanceC
          wgpuRenderPassEncoderDrawIndirect(cmd->replay->pass, predicated, 0);
       else
          wgpuRenderPassEncoderDraw(cmd->replay->pass, vertexCount, instanceCount, firstVertex, firstInstance);
+      repeatable = once && cmd->replay->plain_draw;
    }
+   cmd->replay->repeatable = repeatable;
 }
 
 static void draw_elements_widened(struct wvk_cmd_buffer *cmd, uint32_t indexCount, uint32_t instanceCount,
@@ -6178,6 +6197,8 @@ draw_elements_listed(struct wvk_cmd_buffer *cmd, uint32_t indexCount, uint32_t i
    }
    WGPUBuffer predicated = predicated_draw(
       cmd, (const uint32_t[5]){ indexCount, instanceCount, firstIndex, (uint32_t)vertexOffset, firstInstance }, 5);
+   const bool once = !predicated && draws_once(cmd);
+   bool repeatable = false;
    foreach_viewport(cmd) {
       set_draw_parameters(cmd->replay->state, NULL, 0, true, vertexOffset, firstInstance, draw_id);
       if (!flush_draw(cmd, true))
@@ -6187,7 +6208,9 @@ draw_elements_listed(struct wvk_cmd_buffer *cmd, uint32_t indexCount, uint32_t i
       else
          wgpuRenderPassEncoderDrawIndexed(cmd->replay->pass, indexCount, instanceCount, firstIndex,
                                           vertexOffset, firstInstance);
+      repeatable = once && cmd->replay->plain_draw;
    }
+   cmd->replay->repeatable = repeatable;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -6380,8 +6403,17 @@ wvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount, const VkM
    if (cond == WVK_CONDITION_SKIP)
       return;
    cmd->replay->cond_gpu = cond == WVK_CONDITION_GPU;
+   cmd->replay->repeatable = false;
    for (uint32_t i = 0; i < drawCount; ++i) {
       const VkMultiDrawInfoEXT *d = (const VkMultiDrawInfoEXT *)((const uint8_t *)pVertexInfo + (size_t)i * stride);
+      if (cmd->replay->repeatable) {
+         if (d->vertexCount) {
+            wgpuRenderPassEncoderDraw(cmd->replay->pass, d->vertexCount, instanceCount, d->firstVertex,
+                                      firstInstance);
+            wvk_count(WVK_CENSUS_REPEATED_DRAWS, 1);
+         }
+         continue;
+      }
       draw_arrays(cmd, d->vertexCount, instanceCount, d->firstVertex, firstInstance, i);
    }
    cmd->replay->cond_gpu = false;
@@ -6397,9 +6429,18 @@ wvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (cond == WVK_CONDITION_SKIP)
       return;
    cmd->replay->cond_gpu = cond == WVK_CONDITION_GPU;
+   cmd->replay->repeatable = false;
    for (uint32_t i = 0; i < drawCount; ++i) {
       const VkMultiDrawIndexedInfoEXT *d =
          (const VkMultiDrawIndexedInfoEXT *)((const uint8_t *)pIndexInfo + (size_t)i * stride);
+      if (cmd->replay->repeatable) {
+         if (d->indexCount) {
+            wgpuRenderPassEncoderDrawIndexed(cmd->replay->pass, d->indexCount, instanceCount, d->firstIndex,
+                                             pVertexOffset ? *pVertexOffset : d->vertexOffset, firstInstance);
+            wvk_count(WVK_CENSUS_REPEATED_DRAWS, 1);
+         }
+         continue;
+      }
       draw_elements(cmd, d->indexCount, instanceCount, d->firstIndex, pVertexOffset ? *pVertexOffset : d->vertexOffset,
                     firstInstance, i);
    }
