@@ -26,8 +26,17 @@ dEQP-VK run. In a browser it is part of libwink, over emdawnwebgpu.
 - **Pipelines are made at the draw.** A WebGPU pipeline holds much of what
   Vulkan keeps as dynamic state, and its bind group layouts hold what only
   the shaders say. So pipelines are built from the bound shaders and the
-  runtime's dynamic graphics state, and cached by all of it. Bind groups are
-  built from descriptor sets and kept until the set is written again.
+  runtime's dynamic graphics state, and cached by all of it.
+- **Bind groups are kept by what is in them**, on the device, for 256
+  submits after their last use: an application that allocates a set for
+  every draw has one bind group for all of its sets of the same things.
+  Uniform buffers are at dynamic offsets, as many a pipeline layout as
+  WebGPU has, so a ring of uniform blocks is one bind group too. Each set
+  also has its last few, until it is written again.
+- **A draw sets on its pass only what is new** (`struct wvk_emitted`), and
+  chooses shaders and a pipeline again only for new state. The rest of a
+  `vkCmdDrawMulti*EXT` after its first draw is only WebGPU's draw calls,
+  where nothing about a draw is the driver's to do.
 - **Shaders:** SPIR-V → NIR (vtn) → descriptors remapped, combined image
   samplers split, push constants as a storage buffer → zink's `nir_to_spirv`
   → Tint → WGSL. Set N is `@group(N)`, and each element of a Vulkan binding
@@ -46,8 +55,7 @@ dEQP-VK run. In a browser it is part of libwink, over emdawnwebgpu.
   - alpha to one, and coverage from alpha where WebGPU's won't do (with
     one sample, or with the shader's own mask);
   - the samples positions are placed for;
-  - whether the pass has a depth attachment to write to;
-  - where each set's records are.
+  - whether the pass has a depth attachment to write to.
 
   Shaders compiled apart don't know that state: shader objects, a fast
   link's pipeline libraries, and anything with dynamic vertex input or
@@ -122,9 +130,10 @@ dEQP-VK run. In a browser it is part of libwink, over emdawnwebgpu.
   and WebGPU binding), and reads are selected from, writes done where it
   matches.
 - **What WebGPU's objects cannot hold** of descriptors, shaders do
-  themselves: each set has a record for each of its bindings, which the
-  shader reads at the draw (`wvk_nir_descriptors.c`), from the push binding
-  after the push constants. Texel buffers are
+  themselves: a descriptor has a record, which the shader reads at the draw
+  (`wvk_nir_descriptors.c`), from the push binding after the push
+  constants. Only the records a draw's shaders read are there, each
+  shader's one after another (`struct wvk_records`). Texel buffers are
   storage buffers whose format the shader decodes and encodes, views'
   swizzles are applied to what is read through them, and samplers' border
   colours, mirroring once, LOD bias and unnormalized coordinates are the
@@ -442,14 +451,23 @@ dEQP-VK run. In a browser it is part of libwink, over emdawnwebgpu.
   buffers read and written through the binding of all of the WGPUBuffer
   it is of (`WVK_DRIVER_SLOT_MERGED`, four of them), at where its record
   says it is, dynamic offset added (`WVK_META_BUF_BASE`). The mapping is
-  of every buffer the draw's sets have, alike for all its stages. A stage
+  of every buffer the draw's sets have, alike for all its stages, and of
+  a dispatch's those its shader has. A stage
   run as compute beside the driver's buffers -- mesh and task shaders --
   merges always. The driver's own buffers past WebGPU's 8 dynamic storage
   buffers a pipeline layout are bound at their offsets, in a bind group of
   the draw's.
 - **Arrays of descriptors** are bindings of their own. A dynamic or
   non-uniform index chooses among them in the shader: reads from each,
-  selected; writes only where the index is.
+  selected; writes only where the index is. An index that can only be one
+  of a few -- an element of a constant array, or a choice or sum of such --
+  chooses among those.
+- **Sets far bigger than WebGPU binds** (descriptor indexing: one set of
+  every descriptor, as Iris has) work where each shader names few of them.
+  A set has room for 960 WebGPU bindings, which the update-after-bind
+  limits say, and only the ones a shader uses are bound. A shader of more
+  samplers or images than WebGPU binds a stage fails its pipeline, and the
+  log says which shader, how many, and the limit.
 - **Mutable descriptors** (mutableDescriptorType): every descriptor is one
   struct already, and a binding's WebGPU binding is of the kind the
   shader's use of it says. A mutable one keeps the type written or copied
@@ -657,6 +675,10 @@ for the window test:
 - `wvk_smoke`: memory, copies, clears, sync, and a headless swapchain.
 - `wvk_draw`: draws, push constants, a negative viewport, textures,
   `vkCmdClearAttachments` and blits, all read back.
+- `wvk_cells`: a thousand draws a pass in the ways Minecraft and Sodium
+  make them, read back, and how long recording and submitting each takes.
+- `wvk_heap`: one set of every descriptor, as Iris has it, and a buffer of
+  440 MiB.
 - `wvk_window [--resize] [--hidpi]`: presents to an SDL3 window.
 
 vkcube runs as well; brew's binary is
@@ -713,9 +735,11 @@ presents are queued without waiting (`WINK_VK_ASYNC=0` makes them round
 trips again); waits for fences, semaphores and images sleep on the worker
 until the main thread retires work and notifies it; the swapchain takes
 the size the main thread last saw. `WINK_VK_CENSUS=1` logs, every 240
-presents, which calls still waited for the main thread.
+presents, which calls still waited for the main thread, and what the
+replays did a frame: draws, WebGPU calls by kind, bind groups set and
+kept, pipelines set and made, bytes uploaded and the time it took.
 
-`wink/build.sh --test` runs `wvk_smoke` and `wvk_draw` in headless Chrome,
+`wink/build.sh --test` runs these but `wvk_window` in headless Chrome,
 with a generated shim standing in for the loader (`wink/test/vk`). By
 hand:
 
@@ -725,6 +749,10 @@ node wink/test/run-browser.mjs OUT --page='vk.html?test=wvk_draw'
 ```
 
 ## Environment
+
+The device is `wink Vulkan 1.3 on WebGPU (<adapter>, <backend>)`, its driver
+`wink`. Messages go through Mesa's log, tagged `wink-vk`; see
+[Log messages](../../../wink/README.md#log-messages).
 
 | variable | effect |
 | --- | --- |
@@ -754,7 +782,7 @@ node wink/test/run-browser.mjs OUT --page='vk.html?test=wvk_draw'
   pointers.
 - Descriptor indexing's features, each of them, but not
   `VK_EXT_descriptor_indexing`: that asks for 500000 descriptors a stage,
-  where WebGPU has a few dozen bindings.
+  where a set has room for 960 and WebGPU binds a few dozen a stage.
 - Line rasterization modes, stipples and widths of lines with adjacency,
   which are WebGPU's one-pixel lines; and Bresenham's lines on a
   multisampled pass, whose quads cover samples, not whole pixels.

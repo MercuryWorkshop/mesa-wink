@@ -129,7 +129,7 @@ for v in $WINK_VARIANTS; do
     # The Vulkan driver: its native tests, with a shim for a loader.
     if have glslangValidator; then
       run bash "$WINK_DIR/test/vk/build-vk.sh" "$v" "$WINK_OUT/$v" "$WINK_EMBIN/emcc" "$WINK_BUILD_ROOT/test/vk-$v" >/dev/null
-      for t in wvk_smoke wvk_draw; do
+      for t in wvk_smoke wvk_draw wvk_cells wvk_heap; do
         run node "$WINK_DIR/test/run-browser.mjs" "$WINK_BUILD_ROOT/test/vk-$v" "--page=vk.html?test=$t" \
           || die "Vulkan test $t failed"
         if [ "$v" = mt ]; then

@@ -292,6 +292,36 @@ Driver switches worth knowing:
 * `GEX_WGPU_NO_ASTC`, `GEX_WGPU_NO_ETC2`, `GEX_WGPU_NO_BC` hide a compression
   feature, so st/mesa decodes on the CPU instead.
 * `GEX_WGPU_TIMING=1` shows the share of time spent in draws and in present.
+* `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every copy and blit,
+  as it was before they were recorded into it.
+* `GEX_WGPU_NO_PROVOKING=1` draws flat varyings from the first vertex, as
+  WebGPU has them, where GL's are the last's: wrong, but it shows what the
+  reordered index buffers cost.
+
+With the GL of a worker on the main thread:
+
+* `WINK_ASYNC_NAMES=0` waits for the main thread in every `glGen*` and
+  `glCreate*`, which otherwise take names made ahead.
+* `WINK_GETERROR_NOWAIT=1` answers `glGetError` without waiting, except after
+  an allocation that may run out of memory. Other errors are only logged.
+  Off by default.
+
+#### Driver strings
+
+* `GL_RENDERER` is `wink OpenGL 4.6 on WebGPU (<adapter>, <backend>)`, or
+  `wink OpenGL ES 3.2 ...`. `GL_VENDOR` stays `Mesa`, and `GL_VERSION`
+  Mesa's own.
+* NVIDIA is `NV` in `GL_RENDERER`: Minecraft turns persistent mapping off
+  where it finds `nvidia` there. The log and Vulkan have the name as it is.
+* All WebGPU says of the adapter (vendor, architecture, device, description,
+  backend) is logged once, when the device is made.
+
+#### Log messages
+
+Everything goes through Mesa's log, tagged `wink`, `wink-gl` or `wink-vk`, and
+in the browser to the console method of its level. Only what went wrong is a
+warning or an error; the rest is debug, which browsers hide unless "Verbose"
+is on. `MESA_LOG_LEVEL=warning` drops it before it gets there.
 
 Memory:
 
