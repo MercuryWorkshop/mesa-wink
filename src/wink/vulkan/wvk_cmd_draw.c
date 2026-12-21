@@ -43,9 +43,18 @@
 /* ---------------------------------------------------------------------- */
 /* Bind group layouts and pipeline layouts */
 
+static void age_bind_groups(struct wvk_device *dev, bool all);
+static uint32_t cached_group_hash(const void *key);
+static bool cached_group_equal(const void *a, const void *b);
+
 struct wvk_bgl_entry {
    struct wvk_shader_binding b;
    uint32_t visibility;   /* WGPUShaderStage */
+   /* A uniform buffer whose place is all in its dynamic offset, whether
+    * the application's is dynamic or not: sets that differ only in where
+    * in a buffer their blocks are, as with a ring of them, have one bind
+    * group. As many a layout as WebGPU lets be dynamic. */
+   uint32_t rebased;
 };
 
 struct wvk_bgl {
@@ -97,7 +106,7 @@ bgl_entry(const struct wvk_bgl_entry *e)
    switch (e->b.kind) {
    case WVK_BINDING_UNIFORM:
       out.buffer.type = WGPUBufferBindingType_Uniform;
-      out.buffer.hasDynamicOffset = e->b.dynamic;
+      out.buffer.hasDynamicOffset = e->b.dynamic || e->rebased;
       break;
    case WVK_BINDING_STORAGE:
       out.buffer.type = WGPUBufferBindingType_Storage;
@@ -271,10 +280,32 @@ get_layout(struct wvk_device *dev, struct wvk_shader *const *shaders, uint32_t s
       --dynamic_storage;
    }
 
+   uint32_t dynamic_uniform = 0;
+   for (uint32_t g = 0; g < group_count; ++g) {
+      for (uint32_t i = 0; entries[g] && i < counts[g]; ++i)
+         dynamic_uniform += entries[g][i].b.dynamic && entries[g][i].b.kind == WVK_BINDING_UNIFORM;
+   }
+
    struct wvk_layout key = { .group_count = group_count };
    bool ok = true;
    for (uint32_t g = 0; g < group_count && ok; ++g) {
       qsort(entries[g], counts[g], sizeof(struct wvk_bgl_entry), compare_entries);
+      uint32_t group_dynamic = 0;
+      for (uint32_t i = 0; i < counts[g]; ++i)
+         group_dynamic += entries[g][i].b.dynamic;
+      for (uint32_t i = 0; i < counts[g]; ++i) {
+         struct wvk_bgl_entry *e = &entries[g][i];
+         if (e->b.kind != WVK_BINDING_UNIFORM || (g == WVK_DRIVER_GROUP && e->b.binding >= WVK_DRIVER_SLOT_BASE))
+            continue;
+         if (!e->b.dynamic) {
+            if (dynamic_uniform >= limits->maxDynamicUniformBuffersPerPipelineLayout ||
+                group_dynamic >= WVK_MAX_DYNAMIC)
+               continue;
+            ++dynamic_uniform;
+            ++group_dynamic;
+         }
+         e->rebased = true;
+      }
       key.groups[g] = counts[g] ? get_bgl(dev, entries[g], counts[g]) : dev->empty_bgl;
       ok = key.groups[g] != NULL;
    }
@@ -519,6 +550,7 @@ wvk_device_init_pipeline_caches(struct wvk_device *dev)
        !dev->compute_pipelines || !dev->live_shader_ids)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   dev->bind_groups = _mesa_hash_table_create(NULL, cached_group_hash, cached_group_equal);
    dev->empty_bgl = get_bgl(dev, NULL, 0);
    if (!dev->empty_bgl)
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
@@ -684,6 +716,9 @@ wvk_device_finish_pipeline_caches(struct wvk_device *dev)
             wgpuRenderPipelineRelease(dev->shadow_pipelines[i][j]);
       }
    }
+   age_bind_groups(dev, true);
+   _mesa_hash_table_destroy(dev->bind_groups, NULL);
+   dev->bind_groups = NULL;
    if (dev->null_buffer)
       wgpuBufferRelease(dev->null_buffer);
    if (dev->null_storage)
@@ -767,6 +802,7 @@ wvk_device_doom_buffer(struct wvk_device *dev, WGPUBuffer buffer)
 void
 wvk_device_replay_begin(struct wvk_device *dev)
 {
+   age_bind_groups(dev, false);
    simple_mtx_lock(&dev->doom_lock);
    dev->replaying = true;
    simple_mtx_unlock(&dev->doom_lock);
@@ -777,6 +813,7 @@ wvk_device_replay_end(struct wvk_device *dev)
 {
    simple_mtx_lock(&dev->doom_lock);
    dev->replaying = false;
+   ++dev->replays;
    util_dynarray_foreach(&dev->doomed_textures, WGPUTexture, t) {
       wgpuTextureDestroy(*t);
       wgpuTextureRelease(*t);
@@ -1845,8 +1882,6 @@ find_buffer_swap(const struct wvk_replay *replay, uint32_t group, uint32_t bindi
    return NULL;
 }
 
-/* A bind group of the set; with `replay`, what it reads of images the
- * pass renders to read their copies instead, and of buffers it writes. */
 /* A texture of its own for a writable storage binding of what an earlier
  * one of the group writes too: WebGPU will not have both, where Vulkan
  * leaves the application to keep their writes apart. What it writes is
@@ -1897,18 +1932,16 @@ storage_views_alias(const struct wvk_descriptor *a, const struct wvk_descriptor 
    return a0 < b1 && b0 < a1;
 }
 
-static WGPUBindGroup
-make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct wvk_descriptor_set *set,
-                uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay)
+/* What a bind group of the set is of; with `replay`, what it reads of
+ * images the pass renders to read their copies instead, and of buffers it
+ * writes. `own_views` are views made for it alone, the caller's to release
+ * once it is made. False if something could not be made. */
+static bool
+bind_group_entries(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct wvk_descriptor_set *set,
+                   uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay,
+                   WGPUBindGroupEntry *entries, struct util_dynarray *own_views)
 {
    const struct wvk_physical_device *pdev = wvk_device_physical(dev);
-   wvk_count(WVK_CENSUS_BIND_GROUPS_MADE, 1);
-   WGPUBindGroupEntry *entries = calloc(MAX2(bgl->count, 1), sizeof(*entries));
-   if (!entries)
-      return NULL;
-   /* Views made for it, which it keeps. */
-   struct util_dynarray own_views;
-   util_dynarray_init(&own_views, NULL);
    for (uint32_t i = 0; i < bgl->count; ++i) {
       const struct wvk_shader_binding *b = &bgl->entries[i].b;
       WGPUBindGroupEntry *e = &entries[i];
@@ -1984,7 +2017,7 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
             break;
          }
          e->buffer = d->buffer;
-         e->offset = d->offset;
+         e->offset = bgl->entries[i].rebased ? 0 : d->offset;
          e->size = binding_size(pdev, b, d);
          break;
       }
@@ -2035,7 +2068,7 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
             WGPUTextureView v = wgpuTextureCreateView(wvk_image_texture(d->view_image, d->view_texture, &first_level),
                                                       &vd);
             if (v) {
-               util_dynarray_append(&own_views, v);
+               util_dynarray_append(own_views, v);
                e->textureView = v;
             }
          }
@@ -2063,29 +2096,182 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
             continue;
          WGPUTextureView v = scratch_storage_view(dev, d);
          if (v) {
-            util_dynarray_append(&own_views, v);
+            util_dynarray_append(own_views, v);
             entries[i].textureView = v;
          }
          break;
       }
    }
-   WGPUBindGroup bg = NULL;
    for (uint32_t i = 0; i < bgl->count; ++i) {
       const uint8_t kind = bgl->entries[i].b.kind;
       if ((kind == WVK_BINDING_TEXTURE || kind == WVK_BINDING_STORAGE_TEXTURE) && !entries[i].textureView)
-         goto out;
+         return false;
    }
+   return true;
+}
+
+static WGPUBindGroup
+create_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const WGPUBindGroupEntry *entries)
+{
+   wvk_count(WVK_CENSUS_BIND_GROUPS_MADE, 1);
    WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    desc.label = wvk_sv("wvk bind group");
    desc.layout = bgl->layout;
    desc.entryCount = bgl->count;
    desc.entries = entries;
-   bg = wgpuDeviceCreateBindGroup(dev->wgpu, &desc);
+   return wgpuDeviceCreateBindGroup(dev->wgpu, &desc);
+}
+
+/* A bind group by what is in it. It references the objects, so that no
+ * other is ever where one of them was. */
+struct wvk_cached_group {
+   uint32_t hash;
+   uint32_t count;
+   const struct wvk_bgl *bgl;
+   WGPUBindGroup group;
+   uint64_t used;   /* the last replay that did */
+   struct {
+      uint64_t offset, size;
+      const void *object;
+   } entries[];
+};
+
+static uint32_t
+cached_group_hash(const void *key)
+{
+   return ((const struct wvk_cached_group *)key)->hash;
+}
+
+static bool
+cached_group_equal(const void *a, const void *b)
+{
+   const struct wvk_cached_group *x = a, *y = b;
+   if (x->bgl != y->bgl || x->count != y->count)
+      return false;
+   for (uint32_t i = 0; i < x->count; ++i) {
+      if (x->entries[i].object != y->entries[i].object || x->entries[i].offset != y->entries[i].offset ||
+          x->entries[i].size != y->entries[i].size)
+         return false;
+   }
+   return true;
+}
+
+static void
+cached_group_objects(const WGPUBindGroupEntry *entries, uint32_t count)
+{
+   for (uint32_t i = 0; i < count; ++i) {
+      if (entries[i].buffer)
+         wgpuBufferAddRef(entries[i].buffer);
+      if (entries[i].sampler)
+         wgpuSamplerAddRef(entries[i].sampler);
+      if (entries[i].textureView)
+         wgpuTextureViewAddRef(entries[i].textureView);
+   }
+}
+
+static void
+free_cached_group(struct wvk_cached_group *c)
+{
+   for (uint32_t i = 0; i < c->count; ++i) {
+      void *object = (void *)c->entries[i].object;
+      if (!object)
+         continue;
+      switch (c->bgl->entries[i].b.kind) {
+      case WVK_BINDING_UNIFORM:
+      case WVK_BINDING_STORAGE:
+      case WVK_BINDING_STORAGE_READ:
+         wgpuBufferRelease(object);
+         break;
+      case WVK_BINDING_SAMPLER:
+      case WVK_BINDING_SAMPLER_COMPARE:
+      case WVK_BINDING_SAMPLER_NONFILTERING:
+         wgpuSamplerRelease(object);
+         break;
+      default:
+         wgpuTextureViewRelease(object);
+         break;
+      }
+   }
+   wgpuBindGroupRelease(c->group);
+   free(c);
+}
+
+/* Groups no submit used for a while go, and where there are very many,
+ * all that the last did not. After a replay. */
+#define WVK_CACHED_GROUPS 4096
+#define WVK_CACHED_GROUP_AGE 256
+
+static void
+age_bind_groups(struct wvk_device *dev, bool all)
+{
+   if (!dev->bind_groups)
+      return;
+   const bool full = _mesa_hash_table_num_entries(dev->bind_groups) > WVK_CACHED_GROUPS;
+   if (!all && !full && dev->replays % 64)
+      return;
+   const uint64_t age = full ? 0 : WVK_CACHED_GROUP_AGE;
+   hash_table_foreach(dev->bind_groups, he) {
+      struct wvk_cached_group *c = he->data;
+      if (all || c->used + age < dev->replays) {
+         _mesa_hash_table_remove(dev->bind_groups, he);
+         free_cached_group(c);
+      }
+   }
+}
+
+/* A bind group of the set, the caller's to release: the one there is of
+ * the same things, but where it has views made for it alone. */
+static WGPUBindGroup
+make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct wvk_descriptor_set *set,
+                uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay)
+{
+   WGPUBindGroupEntry *entries = calloc(MAX2(bgl->count, 1), sizeof(*entries));
+   struct wvk_cached_group *c = calloc(1, sizeof(*c) + bgl->count * sizeof(c->entries[0]));
+   struct util_dynarray own_views;
+   util_dynarray_init(&own_views, NULL);
+   WGPUBindGroup bg = NULL;
+   if (!entries || !c || !bind_group_entries(dev, bgl, set, group, st, replay, entries, &own_views))
+      goto out;
+   /* What replays read copies of is new every time; and without a set are
+    * the driver's (dev->driver_groups). */
+   if (replay || !set || own_views.size || !dev->bind_groups) {
+      bg = create_bind_group(dev, bgl, entries);
+      goto out;
+   }
+   c->bgl = bgl;
+   c->count = bgl->count;
+   for (uint32_t i = 0; i < bgl->count; ++i) {
+      c->entries[i].object = entries[i].buffer    ? (const void *)entries[i].buffer
+                             : entries[i].sampler ? (const void *)entries[i].sampler
+                                                  : (const void *)entries[i].textureView;
+      c->entries[i].offset = entries[i].buffer ? entries[i].offset : 0;
+      c->entries[i].size = entries[i].buffer ? entries[i].size : 0;
+   }
+   c->hash = _mesa_hash_data(c->entries, bgl->count * sizeof(c->entries[0])) ^ bgl->hash;
+   struct hash_entry *he = _mesa_hash_table_search_pre_hashed(dev->bind_groups, c->hash, c);
+   if (he) {
+      struct wvk_cached_group *found = he->data;
+      found->used = dev->replays;
+      bg = found->group;
+      wgpuBindGroupAddRef(bg);
+      goto out;
+   }
+   bg = create_bind_group(dev, bgl, entries);
+   if (!bg)
+      goto out;
+   c->used = dev->replays;
+   c->group = bg;
+   if (_mesa_hash_table_insert_pre_hashed(dev->bind_groups, c->hash, c, c)) {
+      wgpuBindGroupAddRef(bg);
+      cached_group_objects(entries, bgl->count);
+      c = NULL;
+   }
 out:
    util_dynarray_foreach(&own_views, WGPUTextureView, v)
       wgpuTextureViewRelease(*v);
    util_dynarray_fini(&own_views);
    free(entries);
+   free(c);
    return bg;
 }
 
@@ -2683,10 +2869,14 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
          uint32_t dynamic_index = 0;
          const struct wvk_descriptor *d = slot_descriptor(bound->set, b->binding, &sampler, &dynamic_index);
          uint32_t dynamic = 0;
-         if (b->dynamic && offset_count < WVK_MAX_DYNAMIC) {
-            dynamic = dynamic_index < WVK_MAX_DYNAMIC ? bound->dynamic_offsets[dynamic_index] : 0;
+         const bool rebased = bgl->entries[i].rebased;
+         if ((b->dynamic || rebased) && offset_count < WVK_MAX_DYNAMIC) {
+            if (b->dynamic && dynamic_index < WVK_MAX_DYNAMIC)
+               dynamic = bound->dynamic_offsets[dynamic_index];
             /* A copy starts where its range did. */
-            offsets[offset_count++] = swapped && find_buffer_swap(replay, g, b->binding) ? 0 : dynamic;
+            offsets[offset_count++] = swapped && find_buffer_swap(replay, g, b->binding) ? 0
+                                      : rebased && d && d->buffer ? (uint32_t)d->offset + dynamic
+                                                                  : dynamic;
          }
          if (d && d->mem) {
             struct wvk_descriptor at = *d;

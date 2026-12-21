@@ -91,6 +91,11 @@ struct wvk_device {
       WGPUBindGroup group;
    } driver_groups[8];
    uint32_t driver_group_next;
+   /* Bind groups of sets, by layout and what is bound, whichever set it is
+    * of: struct wvk_cached_group (wvk_cmd_draw.c). And the submits
+    * replayed, which say how old one is. */
+   struct hash_table *bind_groups;
+   uint64_t replays;
    /* The shaders of copies WebGPU does not do: query results, bytes
     * between buffer layouts, and depth out of a texture. */
    WGPUComputePipeline copy_query_pipeline;
