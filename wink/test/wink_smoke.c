@@ -1016,6 +1016,106 @@ norm16_attachments(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* What a shader stores the next one reads after glMemoryBarrier, with nothing
+ * else between them: draw to draw in one render target, by a buffer and by an
+ * image (r32f, and r8 that WebGPU can't store to), and draw to dispatch to
+ * draw. Each step adds one, so a step that read too early shows. */
+static void
+shader_barriers(void)
+{
+   static const char *vs =
+      "#version 430 core\n"
+      "void main() {\n"
+      "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+      "}\n";
+#define BARRIER_DECLS                                                        \
+      "layout(std430, binding=0) buffer Data { uint count; };\n"             \
+      "layout(r32f, binding=0) uniform image2D image;\n"                     \
+      "layout(r8, binding=1) uniform writeonly image2D small;\n"             \
+      "uniform sampler2D small_tex;\n"
+#define BARRIER_STEP                                                         \
+      "  float was = imageLoad(image, ivec2(0)).r;\n"                        \
+      "  uint small_was = uint(round(texelFetch(small_tex, ivec2(0), 0).r * 255.0));\n" \
+      "  if (was == float(count) && small_was == count) {\n"                 \
+      "    imageStore(image, ivec2(0), vec4(was + 1.0));\n"                  \
+      "    imageStore(small, ivec2(0), vec4(float(small_was + 1u) / 255.0));\n" \
+      "    count = count + 1u;\n"                                            \
+      "  }\n"
+   static const char *step_fs =
+      "#version 430 core\n" BARRIER_DECLS "out vec4 color;\n"
+      "void main() {\n" BARRIER_STEP "  color = vec4(0.0);\n}\n";
+   static const char *step_cs =
+      "#version 430 core\nlayout(local_size_x=1) in;\n" BARRIER_DECLS
+      "void main() {\n" BARRIER_STEP "}\n";
+   static const char *show_fs =
+      "#version 430 core\n"
+      "layout(std430, binding=0) buffer Data { uint count; }; out vec4 color;\n"
+      "void main() { color = vec4(float(count) / 255.0, 0.0, 0.0, 1.0); }\n";
+   GLuint step = link_program(vs, step_fs, "shader barriers draw");
+   GLuint show = link_program(vs, show_fs, "shader barriers show");
+   GLuint shader = compile(GL_COMPUTE_SHADER, step_cs), dispatch = p_glCreateProgram();
+   p_glAttachShader(dispatch, shader);
+   p_glLinkProgram(dispatch);
+   p_glDeleteShader(shader);
+   GLuint vao, buffer, textures[2], target, fbo;
+   const uint32_t zero = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, 4, &zero, GL_DYNAMIC_DRAW);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   p_glGenTextures(2, textures);
+   for (unsigned i = 0; i < 2; ++i) {
+      const float none = 0;
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_R8 : GL_R32F, 1, 1, 0, GL_RED, GL_FLOAT, &none);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glBindImageTexture(i, textures[i], 0, GL_FALSE, 0, i ? GL_WRITE_ONLY : GL_READ_WRITE, i ? GL_R8 : GL_R32F);
+   }
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glViewport(0, 0, 1, 1);
+   const GLbitfield bits = GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                           GL_TEXTURE_FETCH_BARRIER_BIT;
+   unsigned want = 0;
+   for (unsigned i = 0; i < 12; ++i, ++want) {
+      if (i % 4 == 3) {
+         p_glUseProgram(dispatch);
+         p_glDispatchCompute(1, 1, 1);
+      } else {
+         p_glUseProgram(step);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+      p_glMemoryBarrier(bits);
+   }
+   p_glUseProgram(show);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(px[0] == want, "shader barriers: %u of %u steps saw the one before", px[0], want);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "shader barriers: context failed");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glDeleteProgram(step);
+   p_glDeleteProgram(show);
+   p_glDeleteProgram(dispatch);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteTextures(1, &target);
+   p_glDeleteBuffers(1, &buffer);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* An unlimited frame rate is that of the frames drawn, not of the frames
  * asked for: a swap that waits for no animation frame still has to wait for
  * the GPU, or the picture falls further behind with each one. Draw frames
@@ -3184,6 +3284,7 @@ exercise(const char *label, int api, wink_surface *surface)
       flat_varyings();
       object_names();
       batched_copies();
+      shader_barriers();
       unlimited_frames(surface);
    }
 

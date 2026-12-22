@@ -29051,6 +29051,25 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
    if (gex_wgpu_persist_log())
       log_dbg("PERSIST barrier flags=0x%x persistent_count=%u\n",
               flags, ctx->persistent_count);
+   /* Shaders reading what shaders wrote need another pass and no more: WebGPU
+    * orders the passes of an encoder, and what a pass stores to packed images
+    * is copied as it ends. Iris asks for this before most of its programs, and
+    * each submit compares the persistent mappings again: nine of the ten a
+    * frame, and most of 40 MiB compared. A colour target drawn through a
+    * scratch texture gets its texels at the submit, so that one stays. */
+   const unsigned between_shaders =
+      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
+      PIPE_BARRIER_FRAMEBUFFER;
+   bool scratch = false;
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      scratch |= ctx->colors[i] &&
+                 gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]);
+   if (!(flags & ~between_shaders) && !scratch &&
+       !GEX_GETENV_ONCE("GEX_WGPU_BARRIER_SUBMIT")) {
+      GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
+      gex_wgpu_end_pass(ctx);
+      return;
+   }
    gex_wgpu_submit_pending(ctx);
    /* Everything this driver submits goes to one WebGPU queue in order, so
     * ordering needs nothing further -- but a persistent mapping *is* mapped
