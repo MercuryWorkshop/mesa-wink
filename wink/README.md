@@ -205,7 +205,9 @@ wink_swap_buffers(surface);                        /* never suspends */
   and `wink_swap_buffers` never suspends.
   * A loop that never returns to the browser should call
     `wink_swap_interval(surface, n)`. Each swap then suspends for `n`
-    animation frames, or for one turn of the event loop when `n` is 0.
+    animation frames, or for one turn of the event loop when `n` is 0, and
+    until the GPU has finished the frame before it. WebGPU queues whatever it
+    is given, so without that frames pile up and the picture lags.
   * `wink_yield_frames(n)` is the same wait without a swap, for a windowing
     layer's other paths.
   * Neither waits more than a second, because a hidden tab never runs
@@ -267,8 +269,10 @@ How it works:
 * **Pacing.** `wink_swap_buffers` queues the present behind the frame's GL.
   It returns once the previous frame is on screen, so at most two frames are
   in flight. `wink_swap_interval` sets the number of animation frames per
-  swap (default 1; 0 means just a turn of the event loop). Pacing therefore
-  happens on main, and the worker never has to yield.
+  swap (default 1; 0 means just a turn of the event loop). Either way a swap
+  also waits until the GPU has finished the frame before it, so an unlimited
+  frame rate is one of frames drawn. Pacing therefore happens on main, and the
+  worker never has to yield.
 
 The main thread must keep returning to its event loop. Anything that blocks it
 also blocks every GL call that waits for an answer. `st` builds refuse the flag
@@ -293,7 +297,9 @@ Driver switches worth knowing:
   feature, so st/mesa decodes on the CPU instead.
 * `GEX_WGPU_TIMING=1` shows the share of time spent in draws and in present.
 * `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every copy and blit,
-  as it was before they were recorded into it.
+  as it was before they were recorded into it. `GEX_WGPU_BARRIER_SUBMIT=1`
+  does so at every `glMemoryBarrier` between shaders, which otherwise only
+  ends the render pass.
 * `GEX_WGPU_NO_PROVOKING=1` draws flat varyings from the first vertex, as
   WebGPU has them, where GL's are the last's: wrong, but it shows what the
   reordered index buffers cost.
@@ -301,7 +307,9 @@ Driver switches worth knowing:
 With the GL of a worker on the main thread:
 
 * `WINK_ASYNC_NAMES=0` waits for the main thread in every `glGen*` and
-  `glCreate*`, which otherwise take names made ahead.
+  `glCreate*`, which otherwise take names made ahead. Outside the core
+  profile that ends for textures, framebuffers or renderbuffers once the
+  application binds a name it made up, or once contexts share objects.
 * `WINK_GETERROR_NOWAIT=1` answers `glGetError` without waiting, except after
   an allocation that may run out of memory. Other errors are only logged.
   Off by default.
@@ -334,8 +342,9 @@ Memory:
   (`transcode_astc`, st/mesa's compute pass for ASTC, does not work on this
   driver yet.)
 * 16-bit normalized textures (`GL_R16`, `GL_RGBA16_SNORM`, ...) are stored
-  as they are where the browser has `texture-formats-tier1`, and as float32,
-  twice the size, where it does not.
+  in a browser as float32, twice the size: it can't filter WebGPU's own.
+  Shaders clamp what they write there to the format's range, and NaN to 0.
+  What blending adds up to past 1 stays past it.
 * `GEX_WGSL_CACHE_BYTES` bounds the SPIR-V to WGSL translation cache
   (32 MiB); the page can set it with `gex_wgsl_cache_budget(bytes)`.
 * Link with `-sMALLOC=dlmalloc` (the default) rather than mimalloc in `mt`:
