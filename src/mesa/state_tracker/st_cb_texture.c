@@ -2665,8 +2665,8 @@ st_CompressedTexImage(struct gl_context *ctx, GLuint dims,
  *       texture layouts during texture uploads/downloads, so the blit
  *       we do here should be free in such cases.
  */
-void
-st_GetTexSubImage(struct gl_context * ctx,
+static void
+get_tex_sub_image(struct gl_context * ctx,
                   GLint xoffset, GLint yoffset, GLint zoffset,
                   GLsizei width, GLsizei height, GLint depth,
                   GLenum format, GLenum type, void * pixels,
@@ -2814,6 +2814,50 @@ cpu_transfer:
    _mesa_GetTexSubImage_sw(ctx, xoffset, yoffset, zoffset,
                            width, height, depth,
                            format, type, pixels, texImage);
+}
+
+/**
+ * Called via ctx->Driver.GetTexSubImage()
+ *
+ * A driver without mappable textures gives a transfer memory of its own, as
+ * large as the box: 256 MiB for all of an 8192x8192 atlas, next to the
+ * application's own copy, which a 32-bit address space may not have. So a
+ * large 2D image is read a band of rows at a time.
+ */
+void
+st_GetTexSubImage(struct gl_context * ctx,
+                  GLint xoffset, GLint yoffset, GLint zoffset,
+                  GLsizei width, GLsizei height, GLint depth,
+                  GLenum format, GLenum type, void * pixels,
+                  struct gl_texture_image *texImage)
+{
+   const uint64_t band_bytes = 16u << 20;
+   const GLenum target = texImage->TexObject->Target;
+
+   if (sizeof(void *) == 4 && depth == 1 && width > 0 &&
+       (target == GL_TEXTURE_2D || target == GL_TEXTURE_RECTANGLE) &&
+       !ctx->Pack.BufferObj && !ctx->Pack.Invert) {
+      const uint64_t row_bytes =
+         (uint64_t)width * _mesa_get_format_bytes(texImage->TexFormat);
+      /* A multiple of every block height. */
+      const GLsizei rows =
+         MAX2((GLsizei)(band_bytes / MAX2(row_bytes, 1)) & ~63, 64);
+
+      if (height > rows && row_bytes * height > band_bytes) {
+         const GLint stride =
+            _mesa_image_row_stride(&ctx->Pack, width, format, type);
+
+         for (GLsizei y = 0; y < height; y += rows)
+            get_tex_sub_image(ctx, xoffset, yoffset + y, zoffset,
+                              width, MIN2(rows, height - y), depth,
+                              format, type,
+                              (GLubyte *)pixels + (intptr_t)y * stride,
+                              texImage);
+         return;
+      }
+   }
+   get_tex_sub_image(ctx, xoffset, yoffset, zoffset, width, height, depth,
+                     format, type, pixels, texImage);
 }
 
 

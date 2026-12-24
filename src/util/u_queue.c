@@ -702,14 +702,43 @@ util_queue_init_external(struct util_queue *queue,
    return true;
 }
 
-unsigned
-util_queue_run_external(struct util_queue *queue)
+uint32_t
+util_queue_external_hold(struct util_queue *queue)
+{
+   assert(util_queue_is_external_executor(queue));
+   util_queue_external_release(queue, queue->external_hold_id);
+   queue->external_held = true;
+   queue->external_held_fence = queue->external_fence;
+   queue->external_fence = NULL;
+   return ++queue->external_hold_id;
+}
+
+bool
+util_queue_external_release(struct util_queue *queue, uint32_t hold)
+{
+   if (!queue->external_held || queue->external_hold_id != hold)
+      return false;
+
+   struct util_queue_fence *fence = queue->external_held_fence;
+   queue->external_held = false;
+   queue->external_held_fence = NULL;
+   if (fence)
+      util_queue_fence_signal(fence);
+   return true;
+}
+
+/* `turn`: stop at a held job, and after a job when `yield` says so. */
+static unsigned
+util_queue_run_external_jobs(struct util_queue *queue, bool turn,
+                             bool (*yield)(void *data), void *data)
 {
    unsigned ran = 0;
    assert(queue->flags & UTIL_QUEUE_INIT_EXTERNAL_EXECUTOR);
 
    /* Before reading the queue: a job queued after this kicks again. */
    __atomic_exchange_n(&queue->kick_pending, 0, __ATOMIC_SEQ_CST);
+   if (turn && queue->external_held)
+      return 0;
    mtx_lock(&queue->lock);
    const bool nested = queue->external_running;
    queue->external_running = true;
@@ -725,18 +754,43 @@ util_queue_run_external(struct util_queue *queue)
       mtx_unlock(&queue->lock);
 
       if (job.job) {
+         struct util_queue_fence *const outer = queue->external_fence;
+         queue->external_fence = job.fence;
          job.execute(job.job, job.global_data, 0);
-         if (job.fence)
-            util_queue_fence_signal(job.fence);
+         if (queue->external_fence)
+            util_queue_fence_signal(queue->external_fence);
+         queue->external_fence = outer;
          if (job.cleanup)
             job.cleanup(job.job, job.global_data, 0);
          ran++;
       }
       mtx_lock(&queue->lock);
+      if (turn && (queue->external_held || (yield && yield(data))))
+         break;
    }
    queue->external_running = nested;
    mtx_unlock(&queue->lock);
    return ran;
+}
+
+unsigned
+util_queue_run_external(struct util_queue *queue)
+{
+   return util_queue_run_external_jobs(queue, false, NULL, NULL);
+}
+
+bool
+util_queue_run_external_turn(struct util_queue *queue,
+                             bool (*yield)(void *data), void *data)
+{
+   util_queue_run_external_jobs(queue, true, yield, data);
+   if (queue->external_held)
+      return false;
+
+   mtx_lock(&queue->lock);
+   const bool more = queue->num_threads && queue->num_queued > 0;
+   mtx_unlock(&queue->lock);
+   return more;
 }
 
 /**

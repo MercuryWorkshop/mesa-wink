@@ -52,6 +52,28 @@ wink_js_kick(struct util_queue *queue)
    (void)queue;
 }
 
+void
+wink_js_pace_queue(struct util_queue *queue, uint32_t hold, void *wgpu_queue,
+                   int frames)
+{
+   (void)queue;
+   (void)hold;
+   (void)wgpu_queue;
+   (void)frames;
+}
+
+int
+wink_js_runner_should_yield(void)
+{
+   return 0;
+}
+
+void
+wink_js_forget_queue(struct util_queue *queue)
+{
+   (void)queue;
+}
+
 /* Presentation paces a native swap (FIFO), so there is nothing to wait for. */
 void
 wink_js_yield_frame(int frames)

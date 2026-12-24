@@ -223,12 +223,27 @@ wink_kick(struct util_queue *queue)
    wink_js_kick(queue);
 }
 
+static bool
+runner_should_yield(void *data)
+{
+   (void)data;
+   return wink_js_runner_should_yield();
+}
+
 /* library_wink.js's runner, on the main thread, through
- * WebAssembly.promising: the jobs may suspend (every readback does). */
-EMSCRIPTEN_KEEPALIVE void
+ * WebAssembly.promising: the jobs may suspend (every readback does). One turn
+ * of the queue; returns whether it needs another. */
+EMSCRIPTEN_KEEPALIVE int
 wink_main_run_queue(struct util_queue *queue)
 {
-   util_queue_run_external(queue);
+   return util_queue_run_external_turn(queue, runner_should_yield, NULL);
+}
+
+/* library_wink.js, when the frame a queue was held for has been shown. */
+EMSCRIPTEN_KEEPALIVE void
+wink_main_release_queue(struct util_queue *queue, uint32_t hold)
+{
+   util_queue_external_release(queue, hold);
 }
 
 /* library_wink.js, when the device is lost: a flag any thread can read,
@@ -1061,6 +1076,15 @@ static void
 context_destroy_rpc(void *p)
 {
    wink_context *c = p;
+#if MESA_GLTHREAD_REMOTE
+   if (wink.remote) {
+      struct util_queue *jobs = &c->st->ctx->GLThread.queue;
+      _mesa_glthread_finish(c->st->ctx);
+      wink_js_forget_queue(jobs);
+      /* The surface of a swap still held may outlive the context. */
+      util_queue_external_release(jobs, jobs->external_hold_id);
+   }
+#endif
    st_destroy_context(c->st);
    free(c);
 }
@@ -1456,15 +1480,21 @@ swap_rpc(void *p)
 
 #if MESA_GLTHREAD_REMOTE
 /* A remote swap, run on the main thread after the frame's batches. The
- * runner must give the event loop a turn for the frame to be presented, and
- * waiting for the next animation frame is also the pacing. */
+ * event loop must get a turn for the frame to be presented, and waiting for
+ * the next animation frame is also the pacing. Only this context waits: the
+ * runner serves every context, and suspended here it would hold up the others
+ * for as long as this one has frames to draw. */
 static void
 swap_glthread(struct gl_context *ctx, void *p)
 {
-   (void)ctx;
    wink_surface *s = p;
+   struct util_queue *jobs = &ctx->GLThread.queue;
    swap_here(s);
-   pace_frame(s->swap_interval > 0 ? s->swap_interval : 0);
+   const uint32_t hold = util_queue_external_hold(jobs);
+   WGPUQueue queue = wgpuDeviceGetQueue(wink.device);
+   wink_js_pace_queue(jobs, hold, queue,
+                      s->swap_interval > 0 ? s->swap_interval : 0);
+   wgpuQueueRelease(queue);
 }
 #endif
 

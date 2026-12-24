@@ -29,7 +29,7 @@
 //   Module.winkRunnerStackSize the main-thread runner's stack (default 16MB)
 
 var LibraryWink = {
-  $WINK__deps: ['stackSave', 'stackRestore', 'malloc', 'wink_main_run_queue', 'wink_set_device_lost'],
+  $WINK__deps: ['stackSave', 'stackRestore', 'malloc', 'wink_main_run_queue', 'wink_main_release_queue', 'wink_set_device_lost'],
   $WINK: {
     waiting: [],
     lost: false,
@@ -48,6 +48,13 @@ var LibraryWink = {
     outerSP: 0,
     promisingRun: null,
 
+    // Queues waiting for the frame they swapped to be shown, and for which
+    // hold; and when the queue now running, and the runner since the event
+    // loop last had a turn, started.
+    held: null,
+    queueSince: 0,
+    turnSince: 0,
+
     schedule: function () {
       if (WINK.running || WINK.scheduled) return;
       WINK.scheduled = true;
@@ -58,11 +65,21 @@ var LibraryWink = {
     drain: async function () {
       WINK.scheduled = false;
       WINK.running = true;
+      WINK.turnSince = performance.now();
       try {
+        // Round robin: a queue with more to run goes behind the others.
         while (WINK.pending && WINK.pending.size) {
-          var queues = Array.from(WINK.pending);
-          WINK.pending.clear();
-          for (var i = 0; i < queues.length; ++i) await WINK.runQueue(queues[i]);
+          var queue = WINK.pending.values().next().value;
+          WINK.pending.delete(queue);
+          WINK.queueSince = performance.now();
+          if (await WINK.runQueue(queue)) WINK.pending.add(queue);
+          // Other threads' kicks arrive as tasks, and so do the frames that
+          // held queues wait for: a context that always has work must not
+          // keep those out.
+          if (WINK.pending.size && performance.now() - WINK.turnSince > 8) {
+            await WINK.eventLoop();
+            WINK.turnSince = performance.now();
+          }
         }
       } catch (e) {
         err('wink: main-thread runner failed: ' + (e && e.stack || e));
@@ -70,6 +87,17 @@ var LibraryWink = {
         WINK.running = false;
       }
     },
+
+    // One turn of the event loop, in line with what is queued there:
+    // scheduler.yield would go ahead of other threads' messages.
+    eventLoop: function () {
+      return new Promise(function (resolve) {
+        if (!WINK.channel) WINK.channel = new MessageChannel();
+        WINK.channel['port1']['onmessage'] = resolve;
+        WINK.channel['port2']['postMessage'](0);
+      });
+    },
+    channel: null,
 
     runQueue: async function (queue) {
       if (!WINK.promisingRun) {
@@ -83,7 +111,7 @@ var LibraryWink = {
       stackRestore(WINK.runnerTop);
       WINK.inRunner = true;
       try {
-        await WINK.promisingRun(queue);
+        return await WINK.promisingRun(queue);
       } finally {
         WINK.inRunner = false;
         stackRestore(WINK.outerSP);
@@ -119,6 +147,12 @@ var LibraryWink = {
         else setTimeout(done, 0);
         setTimeout(resolve, 1000);
       });
+    },
+
+    paced: function (queuePtr, frames) {
+      var before = WINK.frameDone;
+      WINK.frameDone = WebGPU.getJsObject(queuePtr)['onSubmittedWorkDone']().catch(function () {});
+      return WINK.turn(frames, before);
     },
 
     wakeAll: function () {
@@ -405,6 +439,32 @@ var LibraryWink = {
     WINK.schedule();
   },
 
+  wink_js_pace_queue__deps: ['$WINK', '$WebGPU'],
+  wink_js_pace_queue: function (queue, hold, queuePtr, frames) {
+    if (!WINK.held) WINK.held = new Map();
+    WINK.held.set(queue, hold);
+    WINK.paced(queuePtr, frames).then(function () {
+      // Destroyed since, or held again by a swap that did not wait for this.
+      if (WINK.held.get(queue) !== hold) return;
+      WINK.held.delete(queue);
+      _wink_main_release_queue(queue, hold);
+      WINK.pending.add(queue);
+      WINK.schedule();
+    });
+  },
+
+  wink_js_runner_should_yield__deps: ['$WINK'],
+  wink_js_runner_should_yield: function () {
+    var now = performance.now();
+    return (WINK.pending.size && now - WINK.queueSince > 1) || now - WINK.turnSince > 8 ? 1 : 0;
+  },
+
+  wink_js_forget_queue__deps: ['$WINK'],
+  wink_js_forget_queue: function (queue) {
+    if (WINK.pending) WINK.pending.delete(queue);
+    if (WINK.held) WINK.held.delete(queue);
+  },
+
   wink_js_yield_frame__deps: ['$WINK'],
   wink_js_yield_frame: function (frames) {
     return WINK.suspend(WINK.turn(frames));
@@ -419,9 +479,7 @@ var LibraryWink = {
   // counted them as drawn.
   wink_js_pace_frame__deps: ['$WINK'],
   wink_js_pace_frame: function (queuePtr, frames) {
-    var before = WINK.frameDone;
-    WINK.frameDone = WebGPU.getJsObject(queuePtr)['onSubmittedWorkDone']().catch(function () {});
-    return WINK.suspend(WINK.turn(frames, before));
+    return WINK.suspend(WINK.paced(queuePtr, frames));
   },
   wink_js_pace_frame__postset:
     "if (typeof WebAssembly.Suspending == 'function') _wink_js_pace_frame = new WebAssembly.Suspending(_wink_js_pace_frame);",

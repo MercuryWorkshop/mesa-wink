@@ -262,6 +262,13 @@ struct util_queue {
    uint32_t kick_pending;
    uint64_t kicks;
    thrd_t external_thread;
+   /* External executor, and its alone: the fence of the job it is running;
+    * whether util_queue_external_hold stopped the queue, the fence of the job
+    * that did, and which hold it is. */
+   struct util_queue_fence *external_fence;
+   bool external_held;
+   struct util_queue_fence *external_held_fence;
+   uint32_t external_hold_id;
 
    /* for cleanup at exit(), protected by exit_mutex */
    struct list_head head;
@@ -290,8 +297,27 @@ bool util_queue_init_external(struct util_queue *queue,
                               void *kick_data);
 
 /* Run every job queued, including ones added while running, and return how
- * many ran. For an external-executor queue; the caller is the executor. */
+ * many ran. For an external-executor queue; the caller is the executor. It
+ * runs what is queued behind a held job too, as whoever calls this wants the
+ * queue empty; that job stays held. */
 unsigned util_queue_run_external(struct util_queue *queue);
+
+/* The same for an executor with several queues, which should take turns:
+ * returns after a job for which `yield` is true (NULL: never), and at a held
+ * job. Returns whether there is more to run now. */
+bool util_queue_run_external_turn(struct util_queue *queue,
+                                  bool (*yield)(void *data), void *data);
+
+/* From inside a job of an external-executor queue, last: the job is not over
+ * when it returns, but when something happens that is not the executor's to
+ * wait for. Until util_queue_external_release its fence is not signalled and
+ * util_queue_run_external_turn runs no job behind it, while the executor is
+ * free for its other queues. Ends the hold before, if there is one. Returns
+ * what to release it with. */
+uint32_t util_queue_external_hold(struct util_queue *queue);
+
+/* On the executor. Returns false if that hold was over already. */
+bool util_queue_external_release(struct util_queue *queue, uint32_t hold);
 
 /* Whether the calling thread is inside util_queue_run_external for `queue`. */
 static inline bool
